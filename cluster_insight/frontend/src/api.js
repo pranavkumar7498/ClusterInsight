@@ -58,4 +58,22 @@ export const api = {
   },
 
   health: () => request('/health'),
+
+  // Auto-Remediation
+  getIncidentActions: (incidentId, clusterId) =>
+    request(`/incidents/${incidentId}/actions${clusterId ? '?cluster_id=' + clusterId : ''}`, { method: 'POST' }),
+  executeRemediation: (action, params, clusterId) =>
+    request(`/remediate${clusterId ? '?cluster_id=' + clusterId : ''}`, {
+      method: 'POST', body: JSON.stringify({ action, params })
+    }),
+
+  // Natural Language Query
+  nlQuery: (question, clusterId) =>
+    request(`/query${clusterId ? '?cluster_id=' + clusterId : ''}`, {
+      method: 'POST', body: JSON.stringify({ question })
+    }),
+
+  // Incident Timeline
+  getTimeline: (clusterId) =>
+    request(`/timeline${clusterId ? '?cluster_id=' + clusterId : ''}`),
 }

@@ -436,6 +436,7 @@ def get_dashboard(cluster_id: Optional[str] = Query(None)):
         recommendations=analysis.recommendations,
         nodes=snapshot.nodes,
         warning_events=[e for e in snapshot.events if e.event_type == "Warning"],
+        all_namespaces=_get_namespaces_from_snapshot(snapshot),
         last_analysis=analysis.timestamp,
     )
 
@@ -772,6 +773,200 @@ def get_remedies_for_report(report_id: str):
         "remedies": report["remedies"],
         "recommendations": report["recommendations"],
         "schema_version": "1.0",
+    }
+
+
+# ---------- Auto-Remediation API ----------
+
+from backend.remediation import RemediationEngine
+from backend.nl_query import NLQueryEngine
+
+_nl_engine = NLQueryEngine()
+
+
+@app.post("/api/incidents/{incident_id}/actions")
+def get_incident_actions(incident_id: str, cluster_id: Optional[str] = Query(None)):
+    """Get suggested remediation actions for an incident."""
+    _, _, analysis = _get_cluster_state(cluster_id)
+    if not analysis:
+        raise HTTPException(503, "No analysis available")
+
+    incident = None
+    for inc in analysis.incidents:
+        if inc.id == incident_id:
+            incident = inc
+            break
+    if not incident:
+        raise HTTPException(404, "Incident not found in current analysis")
+
+    cluster_cfg = None
+    if cluster_id:
+        clusters = list_all_active_clusters()
+        for c in clusters:
+            if c["id"] == cluster_id:
+                cluster_cfg = c
+                break
+    if not cluster_cfg:
+        clusters = list_all_active_clusters()
+        if clusters:
+            cluster_cfg = clusters[0]
+
+    if not cluster_cfg:
+        raise HTTPException(503, "No cluster configuration available")
+
+    engine = RemediationEngine(cluster_cfg)
+    actions = engine.suggest_actions(incident.model_dump())
+    return {"incident_id": incident_id, "actions": actions}
+
+
+@app.post("/api/remediate")
+async def execute_remediation(request: Request, cluster_id: Optional[str] = Query(None)):
+    """Execute a remediation action on the cluster."""
+    body = await request.json()
+    action = body.get("action", "")
+    params = body.get("params", {})
+
+    if not action or not params:
+        raise HTTPException(400, "action and params are required")
+
+    cluster_cfg = None
+    if cluster_id:
+        clusters = list_all_active_clusters()
+        for c in clusters:
+            if c["id"] == cluster_id:
+                cluster_cfg = c
+                break
+    if not cluster_cfg:
+        clusters = list_all_active_clusters()
+        if clusters:
+            cluster_cfg = clusters[0]
+
+    if not cluster_cfg:
+        raise HTTPException(503, "No cluster configuration available")
+
+    engine = RemediationEngine(cluster_cfg)
+    result = engine.execute_action(action, params)
+
+    if result.get("success"):
+        try:
+            await _run_pipeline_for_cluster(cluster_cfg)
+        except Exception:
+            pass
+
+    return {
+        "action": action,
+        "params": params,
+        "result": result,
+        "timestamp": datetime.utcnow().isoformat(),
+    }
+
+
+# ---------- Natural Language Query API ----------
+
+@app.post("/api/query")
+async def nl_query_endpoint(request: Request, cluster_id: Optional[str] = Query(None)):
+    """Natural language query against cluster state."""
+    body = await request.json()
+    question = body.get("question", "").strip()
+    if not question:
+        raise HTTPException(400, "question is required")
+
+    snapshot, ctx, analysis = _get_cluster_state(cluster_id)
+    if not snapshot or not ctx or not analysis:
+        raise HTTPException(503, "No cluster data available")
+
+    result = _nl_engine.query(question, snapshot, ctx, analysis)
+    return result
+
+
+# ---------- Incident Timeline / Event Correlation API ----------
+
+@app.get("/api/timeline")
+def get_incident_timeline(cluster_id: Optional[str] = Query(None)):
+    """Build a correlated event timeline showing how events cascade into incidents."""
+    snapshot, ctx, analysis = _get_cluster_state(cluster_id)
+    if not snapshot or not analysis:
+        raise HTTPException(503, "No data available")
+
+    timeline_entries = []
+
+    for e in snapshot.events:
+        if e.event_type != "Warning":
+            continue
+        timeline_entries.append({
+            "type": "event",
+            "timestamp": (e.last_seen or e.first_seen or snapshot.timestamp).isoformat(),
+            "sort_ts": (e.last_seen or e.first_seen or snapshot.timestamp).isoformat(),
+            "resource": f"{e.kind}/{e.name}",
+            "namespace": e.namespace,
+            "title": e.reason,
+            "detail": e.message,
+            "severity": "warning",
+            "count": e.count,
+            "related_to": e.name,
+        })
+
+    for inc in analysis.incidents:
+        timeline_entries.append({
+            "type": "incident",
+            "timestamp": inc.detected_at.isoformat(),
+            "sort_ts": inc.detected_at.isoformat(),
+            "resource": f"{inc.resource_kind}/{inc.resource_name}",
+            "namespace": inc.namespace,
+            "title": inc.title,
+            "detail": inc.ai_root_cause or inc.description,
+            "severity": inc.severity.value if hasattr(inc.severity, 'value') else inc.severity,
+            "recommendation": inc.ai_recommendation,
+            "incident_id": inc.id,
+            "related_to": inc.resource_name,
+        })
+
+    for p in snapshot.pods:
+        if p.status in ("Running", "Succeeded"):
+            continue
+        timeline_entries.append({
+            "type": "pod_state",
+            "timestamp": snapshot.timestamp.isoformat(),
+            "sort_ts": snapshot.timestamp.isoformat(),
+            "resource": f"Pod/{p.name}",
+            "namespace": p.namespace,
+            "title": f"Pod {p.status}",
+            "detail": f"Pod '{p.name}' is {p.status}, {p.restarts} restarts, ready={p.ready}",
+            "severity": "critical" if p.is_crashlooping or p.is_oom_killed else "warning",
+            "related_to": p.name,
+        })
+
+    for pvc in snapshot.pvcs:
+        if pvc.status == "Pending":
+            timeline_entries.append({
+                "type": "pvc_state",
+                "timestamp": snapshot.timestamp.isoformat(),
+                "sort_ts": snapshot.timestamp.isoformat(),
+                "resource": f"PVC/{pvc.name}",
+                "namespace": pvc.namespace,
+                "title": "PVC Pending",
+                "detail": f"PVC '{pvc.name}' pending (storage class: {pvc.storage_class})",
+                "severity": "warning",
+                "related_to": pvc.name,
+            })
+
+    timeline_entries.sort(key=lambda x: x["sort_ts"])
+
+    chains = {}
+    for entry in timeline_entries:
+        key = entry["related_to"]
+        if key not in chains:
+            chains[key] = []
+        chains[key].append(entry)
+
+    for entry in timeline_entries:
+        entry.pop("sort_ts", None)
+
+    return {
+        "timeline": timeline_entries,
+        "chains": chains,
+        "total_entries": len(timeline_entries),
+        "total_chains": len(chains),
     }
 
 

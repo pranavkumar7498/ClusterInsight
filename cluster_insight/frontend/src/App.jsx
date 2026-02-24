@@ -9,6 +9,8 @@ import {
 import NamespaceDiagnosticPage from './pages/NamespaceDiagnosticPage'
 import ClustersPage from './pages/ClustersPage'
 import LoginPage from './pages/LoginPage'
+import NLQueryChat from './components/NLQueryChat'
+import IncidentTimeline from './components/IncidentTimeline'
 import { api } from './api'
 
 const API_BASE = '/api'
@@ -165,12 +167,60 @@ function AISummaryPanel({ summary, recommendations }) {
   )
 }
 
-function IncidentCard({ incident }) {
+function IncidentCard({ incident, clusterId, onRemediated }) {
   const [expanded, setExpanded] = useState(false)
+  const [actions, setActions] = useState(null)
+  const [loadingActions, setLoadingActions] = useState(false)
+  const [executing, setExecuting] = useState(null)
+  const [result, setResult] = useState(null)
+  const [confirmAction, setConfirmAction] = useState(null)
+
+  const loadActions = async () => {
+    if (actions) return
+    setLoadingActions(true)
+    try {
+      const res = await api.getIncidentActions(incident.id, clusterId)
+      setActions(res.actions || [])
+    } catch (e) {
+      setActions([])
+    } finally {
+      setLoadingActions(false)
+    }
+  }
+
+  const handleExpand = () => {
+    const next = !expanded
+    setExpanded(next)
+    if (next) loadActions()
+  }
+
+  const executeAction = async (action) => {
+    setConfirmAction(null)
+    setExecuting(action.action)
+    setResult(null)
+    try {
+      const res = await api.executeRemediation(action.action, action.params, clusterId)
+      setResult(res.result)
+      if (res.result?.success && onRemediated) {
+        setTimeout(() => onRemediated(), 2000)
+      }
+    } catch (e) {
+      setResult({ success: false, error: e.message })
+    } finally {
+      setExecuting(null)
+    }
+  }
+
+  const RISK_COLORS = {
+    low: 'bg-emerald-600/80 hover:bg-emerald-500 border-emerald-500/30',
+    medium: 'bg-yellow-600/80 hover:bg-yellow-500 border-yellow-500/30',
+    high: 'bg-red-600/80 hover:bg-red-500 border-red-500/30',
+  }
+
   return (
     <div className="bg-gray-800/50 border border-gray-700/50 rounded-lg overflow-hidden">
       <button
-        onClick={() => setExpanded(!expanded)}
+        onClick={handleExpand}
         className="w-full flex items-center justify-between px-4 py-3 hover:bg-gray-800/80 transition-colors"
       >
         <div className="flex items-center gap-3">
@@ -202,6 +252,56 @@ function IncidentCard({ incident }) {
               <pre className="text-sm text-gray-300 whitespace-pre-wrap bg-gray-900/50 rounded p-3 font-mono text-xs">{incident.ai_recommendation}</pre>
             </div>
           )}
+
+          {/* Auto-Remediation Actions */}
+          <div className="border-t border-gray-700/30 pt-3">
+            <h5 className="text-xs font-semibold text-gray-500 uppercase mb-2 flex items-center gap-1">
+              <Zap size={12} className="text-yellow-400" />
+              Quick Actions
+            </h5>
+            {loadingActions ? (
+              <div className="text-xs text-gray-500">Loading actions...</div>
+            ) : actions && actions.length > 0 ? (
+              <div className="space-y-2">
+                {actions.map((action, i) => (
+                  <div key={i} className="flex items-center gap-2">
+                    {confirmAction === i ? (
+                      <div className="flex items-center gap-2 bg-gray-900/60 border border-gray-700/50 rounded-lg px-3 py-2 flex-1">
+                        <span className="text-xs text-yellow-400 flex-1">Confirm: {action.label}?</span>
+                        <button onClick={() => executeAction(action)}
+                          className="px-2 py-1 bg-red-600 hover:bg-red-500 text-white text-xs rounded font-medium">
+                          Yes, Apply
+                        </button>
+                        <button onClick={() => setConfirmAction(null)}
+                          className="px-2 py-1 bg-gray-700 hover:bg-gray-600 text-gray-300 text-xs rounded">
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => setConfirmAction(i)}
+                        disabled={!!executing}
+                        className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs text-white font-medium border transition-colors disabled:opacity-50 ${RISK_COLORS[action.risk] || RISK_COLORS.medium}`}
+                      >
+                        <Zap size={12} />
+                        {executing === action.action ? 'Applying...' : action.label}
+                        <span className="text-[10px] opacity-70">({action.risk} risk)</span>
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : actions ? (
+              <div className="text-xs text-gray-500">No automated actions available for this incident.</div>
+            ) : null}
+
+            {result && (
+              <div className={`mt-2 text-xs px-3 py-2 rounded-lg border ${result.success ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400' : 'bg-red-500/10 border-red-500/30 text-red-400'}`}>
+                {result.success ? `\u2713 ${result.message}` : `\u2717 ${result.error}`}
+              </div>
+            )}
+          </div>
+
           <div className="flex items-center gap-4 text-xs text-gray-500">
             <span>Namespace: {incident.namespace || 'N/A'}</span>
             <span>Status: {incident.status}</span>
@@ -212,7 +312,7 @@ function IncidentCard({ incident }) {
   )
 }
 
-function IncidentPanel({ incidents }) {
+function IncidentPanel({ incidents, clusterId, onRemediated }) {
   if (!incidents?.length) {
     return (
       <div className="bg-gray-900/50 border border-gray-800 rounded-xl p-5">
@@ -233,7 +333,7 @@ function IncidentPanel({ incidents }) {
       </h3>
       <div className="space-y-2">
         {incidents.map((inc, i) => (
-          <IncidentCard key={inc.id || i} incident={inc} />
+          <IncidentCard key={inc.id || i} incident={inc} clusterId={clusterId} onRemediated={onRemediated} />
         ))}
       </div>
     </div>
@@ -364,6 +464,7 @@ function ClusterMonitorPage({ currentUser, onLogout }) {
   const [refreshing, setRefreshing] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [nsFilter, setNsFilter] = useState('')
+  const [showTimeline, setShowTimeline] = useState(false)
 
   const handleRefresh = async () => {
     setRefreshing(true)
@@ -408,11 +509,8 @@ function ClusterMonitorPage({ currentUser, onLogout }) {
 
   const h = data.cluster_health
 
-  // Extract unique namespaces from incidents + events for the filter dropdown
-  const allNamespaces = [...new Set([
-    ...(data.recent_incidents || []).map(i => i.namespace).filter(Boolean),
-    ...(data.warning_events || []).map(e => e.namespace).filter(Boolean),
-  ])].sort()
+  // Use all namespaces from the cluster snapshot (includes every namespace, not just those with incidents/events)
+  const allNamespaces = data.all_namespaces || []
 
   // Apply namespace filter
   const matchNs = (ns) => {
@@ -539,12 +637,24 @@ function ClusterMonitorPage({ currentUser, onLogout }) {
         <AISummaryPanel summary={data.ai_summary} recommendations={data.recommendations} />
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <IncidentPanel incidents={filteredIncidents} />
+          <IncidentPanel incidents={filteredIncidents} clusterId={cluster.id} onRemediated={refresh} />
           <NodeStatusPanel nodes={data.nodes} />
         </div>
 
+        {showTimeline && <IncidentTimeline clusterId={cluster.id} />}
+        <button
+          onClick={() => setShowTimeline(v => !v)}
+          className="w-full flex items-center justify-center gap-2 py-2 text-xs text-gray-400 hover:text-gray-200 bg-gray-900/30 border border-gray-800 rounded-lg transition-colors"
+        >
+          <Clock size={14} />
+          {showTimeline ? 'Hide Incident Timeline' : 'Show Incident Timeline'}
+          {showTimeline ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        </button>
+
         <EventsPanel events={filteredEvents} />
       </main>
+
+      <NLQueryChat clusterId={cluster.id} />
 
       <footer className="border-t border-gray-800 mt-12 py-6 text-center text-xs text-gray-600">
         ClusterInsight v2.0 — AI-Powered Kubernetes Cluster Monitoring & Diagnostics

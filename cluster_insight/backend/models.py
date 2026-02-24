@@ -188,4 +188,5 @@ class DashboardResponse(BaseModel):
     recommendations: List[str]
     nodes: List[NodeInfo]
     warning_events: List[K8sEvent]
+    all_namespaces: List[str] = Field(default_factory=list)
     last_analysis: Optional[datetime] = None
