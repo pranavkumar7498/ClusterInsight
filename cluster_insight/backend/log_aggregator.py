@@ -23,15 +23,26 @@ except ImportError:
 
 
 class LogAggregator:
-    """Collects pod logs from the K8s API for failing containers."""
+    """Collects pod logs from the K8s API for failing containers.
+    
+    Each instance is bound to a specific cluster config dict.
+    """
 
-    def __init__(self):
+    def __init__(self, cluster_cfg: dict = None):
+        self._cluster_cfg = cluster_cfg
+        self._api_client = None
         self._core_v1 = None
         self._initialized = False
 
     def reset(self):
         """Force re-initialization on next call."""
         self._initialized = False
+        if self._api_client:
+            try:
+                self._api_client.close()
+            except Exception:
+                pass
+        self._api_client = None
         self._core_v1 = None
 
     def _init_client(self):
@@ -41,38 +52,38 @@ class LogAggregator:
             raise RuntimeError("kubernetes package not installed")
         if settings.K8S_IN_CLUSTER:
             k8s_config.load_incluster_config()
+            self._core_v1 = client.CoreV1Api()
+            self._initialized = True
+            return
+
+        cfg = self._cluster_cfg
+        if not cfg:
+            raise RuntimeError("No cluster config provided to log aggregator")
+
+        conn_type = cfg.get("connection_type", "token")
+
+        if conn_type == "kubeconfig" and cfg.get("kubeconfig_data"):
+            import tempfile, os
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".yaml", mode="w")
+            tmp.write(cfg["kubeconfig_data"])
+            tmp.close()
+            try:
+                self._api_client = k8s_config.new_client_from_config(config_file=tmp.name)
+            finally:
+                os.unlink(tmp.name)
         else:
-            # Read cluster config ONLY from DB (no .env fallback)
-            from backend.database import get_active_cluster
-            db_cfg = get_active_cluster()
-
-            if not db_cfg:
-                raise RuntimeError("No cluster configured — add one via the UI")
-
-            conn_type = db_cfg.get("connection_type", "token")
-
-            if conn_type == "kubeconfig" and db_cfg.get("kubeconfig_data"):
-                import tempfile, os
-                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".yaml", mode="w")
-                tmp.write(db_cfg["kubeconfig_data"])
-                tmp.close()
-                try:
-                    k8s_config.load_kube_config(config_file=tmp.name)
-                finally:
-                    os.unlink(tmp.name)
-            else:
-                api_server = db_cfg.get("api_server", "")
-                bearer_token = db_cfg.get("bearer_token", "")
-                skip_tls = db_cfg.get("skip_tls_verify", True)
-                if not api_server or not bearer_token:
-                    raise RuntimeError("Cluster in DB has no api_server or token")
-                configuration = client.Configuration()
-                configuration.host = api_server
-                configuration.api_key = {"authorization": f"Bearer {bearer_token}"}
-                if skip_tls:
-                    configuration.verify_ssl = False
-                client.Configuration.set_default(configuration)
-        self._core_v1 = client.CoreV1Api()
+            api_server = cfg.get("api_server", "")
+            bearer_token = cfg.get("bearer_token", "")
+            skip_tls = cfg.get("skip_tls_verify", True)
+            if not api_server or not bearer_token:
+                raise RuntimeError("Cluster has no api_server or token")
+            configuration = client.Configuration()
+            configuration.host = api_server
+            configuration.api_key = {"authorization": f"Bearer {bearer_token}"}
+            if skip_tls:
+                configuration.verify_ssl = False
+            self._api_client = client.ApiClient(configuration)
+        self._core_v1 = client.CoreV1Api(self._api_client)
         self._initialized = True
 
     def collect_pod_logs(self, pod_name: str, namespace: str,

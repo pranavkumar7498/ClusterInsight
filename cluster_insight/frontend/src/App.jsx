@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react'
+import { Routes, Route, Navigate, useNavigate, useParams } from 'react-router-dom'
 import {
   Activity, AlertTriangle, CheckCircle2, XCircle, Server,
   Container, HardDrive, RefreshCw, Cpu, MemoryStick, Clock,
@@ -12,15 +13,18 @@ import { api } from './api'
 
 const API_BASE = '/api'
 
-function useDashboard(refreshInterval = 30000) {
+function useDashboard(clusterId) {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [lastRefresh, setLastRefresh] = useState(null)
 
   const fetchData = useCallback(async () => {
+    if (!clusterId) return
     try {
-      const res = await fetch(`${API_BASE}/dashboard`)
+      const token = localStorage.getItem('ci_token')
+      const headers = token ? { 'Authorization': `Bearer ${token}` } : {}
+      const res = await fetch(`${API_BASE}/dashboard?cluster_id=${clusterId}`, { headers })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const json = await res.json()
       setData(json)
@@ -31,14 +35,16 @@ function useDashboard(refreshInterval = 30000) {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [clusterId])
 
   useEffect(() => {
-    if (!refreshInterval) return
+    if (!clusterId) return
+    setLoading(true)
+    setData(null)
     fetchData()
-    const interval = setInterval(fetchData, refreshInterval)
+    const interval = setInterval(fetchData, 30000)
     return () => clearInterval(interval)
-  }, [fetchData, refreshInterval])
+  }, [fetchData, clusterId])
 
   return { data, loading, error, refresh: fetchData, lastRefresh }
 }
@@ -268,81 +274,102 @@ function EventsPanel({ events }) {
   )
 }
 
-function LoadingScreen() {
+function LoadingScreen({ message }) {
   return (
-    <div className="min-h-screen flex items-center justify-center">
+    <div className="min-h-screen bg-gray-950 flex items-center justify-center">
       <div className="text-center">
         <div className="w-16 h-16 border-4 border-blue-500/30 border-t-blue-500 rounded-full animate-spin mx-auto mb-4" />
-        <h2 className="text-xl font-semibold text-gray-300">Initializing ClusterInsight</h2>
+        <h2 className="text-xl font-semibold text-gray-300">{message || 'Loading...'}</h2>
         <p className="text-gray-500 mt-2">Collecting cluster telemetry...</p>
       </div>
     </div>
   )
 }
 
-function ErrorScreen({ message, onRetry }) {
+function ErrorScreen({ message, onRetry, retryLabel }) {
   return (
-    <div className="min-h-screen flex items-center justify-center">
+    <div className="min-h-screen bg-gray-950 flex items-center justify-center">
       <div className="text-center">
         <XCircle size={48} className="text-red-400 mx-auto mb-4" />
-        <h2 className="text-xl font-semibold text-gray-300">Connection Error</h2>
+        <h2 className="text-xl font-semibold text-gray-300">Error</h2>
         <p className="text-gray-500 mt-2">{message}</p>
         <button
           onClick={onRetry}
           className="mt-4 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors"
         >
-          Retry
+          {retryLabel || 'Retry'}
         </button>
       </div>
     </div>
   )
 }
 
-export default function App() {
+// ---------- Auth helper ----------
+function useAuth() {
   const [authenticated, setAuthenticated] = useState(!!localStorage.getItem('ci_token'))
   const [currentUser, setCurrentUser] = useState(() => {
     try { return JSON.parse(localStorage.getItem('ci_user') || '{}') } catch { return {} }
   })
-  const [selectedCluster, setSelectedCluster] = useState(null)
-  const [page, setPage] = useState(authenticated ? 'clusters' : 'login')
-  const { data, loading, error, refresh, lastRefresh } = useDashboard(
-    (authenticated && page === 'dashboard') ? 30000 : null
-  )
-  const [refreshing, setRefreshing] = useState(false)
-  const [exporting, setExporting] = useState(false)
-  const [nsFilter, setNsFilter] = useState('')
 
-  // Listen for forced logout (401 from api.js)
   useEffect(() => {
-    const onLogout = () => { setAuthenticated(false); setCurrentUser({}); setPage('login') }
+    const onLogout = () => { setAuthenticated(false); setCurrentUser({}) }
     window.addEventListener('ci_logout', onLogout)
     return () => window.removeEventListener('ci_logout', onLogout)
   }, [])
 
-  const handleLogin = (authData) => {
+  const login = (authData) => {
     setCurrentUser(authData.user || {})
     setAuthenticated(true)
-    setPage('clusters')
   }
 
-  const handleSelectCluster = (cluster) => {
-    setSelectedCluster(cluster)
-    setPage('dashboard')
-    setTimeout(() => refresh(), 100)
-  }
-
-  const handleLogout = () => {
+  const logout = () => {
     api.logout()
     setAuthenticated(false)
     setCurrentUser({})
-    setSelectedCluster(null)
-    setPage('login')
   }
+
+  return { authenticated, currentUser, login, logout }
+}
+
+// ---------- Cluster Monitor Page (reads :clusterName from URL) ----------
+function ClusterMonitorPage({ currentUser, onLogout }) {
+  const { clusterName } = useParams()
+  const navigate = useNavigate()
+  const [cluster, setCluster] = useState(null)
+  const [clusterLoading, setClusterLoading] = useState(true)
+
+  // Resolve cluster name → cluster object from API
+  useEffect(() => {
+    async function resolve() {
+      setClusterLoading(true)
+      try {
+        const clusters = await api.listClusters()
+        const found = (clusters || []).find(c => c.name === clusterName)
+        if (found) {
+          setCluster(found)
+        } else {
+          setCluster(null)
+        }
+      } catch (e) {
+        console.error('Failed to resolve cluster:', e)
+        setCluster(null)
+      } finally {
+        setClusterLoading(false)
+      }
+    }
+    resolve()
+  }, [clusterName])
+
+  const { data, loading, error, refresh, lastRefresh } = useDashboard(cluster?.id)
+  const [refreshing, setRefreshing] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const [nsFilter, setNsFilter] = useState('')
 
   const handleRefresh = async () => {
     setRefreshing(true)
     try {
-      await fetch(`${API_BASE}/analysis/trigger`, { method: 'POST' })
+      const token = localStorage.getItem('ci_token')
+      await fetch(`${API_BASE}/analysis/trigger`, { method: 'POST', headers: token ? { 'Authorization': `Bearer ${token}` } : {} })
       await refresh()
     } finally {
       setRefreshing(false)
@@ -357,7 +384,7 @@ export default function App() {
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
-      a.download = `cluster_insight_incidents_${new Date().toISOString().slice(0,10)}.json`
+      a.download = `cluster_insight_${clusterName}_${new Date().toISOString().slice(0,10)}.json`
       a.click()
       URL.revokeObjectURL(url)
     } catch (e) {
@@ -367,36 +394,44 @@ export default function App() {
     }
   }
 
-  // Login page
-  if (!authenticated || page === 'login') {
-    return <LoginPage onLogin={handleLogin} />
-  }
-
-  // Clusters management page
-  if (page === 'clusters') {
+  // Loading states — don't render dashboard until data is available
+  if (clusterLoading) return <LoadingScreen message="Resolving cluster..." />
+  if (!cluster) {
     return (
-      <ClustersPage
-        onSelectCluster={handleSelectCluster}
-        tenantName={currentUser.tenant_name || ''}
-      />
+      <ErrorScreen message={`Cluster "${clusterName}" not found`}
+        onRetry={() => navigate('/clusters')} retryLabel="Back to Clusters" />
     )
   }
-
-  if (loading) return <LoadingScreen />
+  if (loading) return <LoadingScreen message={`Connecting to ${cluster.name}...`} />
   if (error && !data) return <ErrorScreen message={error} onRetry={refresh} />
-
-  // Namespace Diagnostics page
-  if (page === 'diagnostics') {
-    return (
-      <NamespaceDiagnosticPage
-        clusterId={selectedCluster?.id || 'demo'}
-        clusterName={selectedCluster?.name || 'Cluster'}
-        onBack={() => setPage('dashboard')}
-      />
-    )
-  }
+  if (!data) return <LoadingScreen message="Waiting for data..." />
 
   const h = data.cluster_health
+
+  // Extract unique namespaces from incidents + events for the filter dropdown
+  const allNamespaces = [...new Set([
+    ...(data.recent_incidents || []).map(i => i.namespace).filter(Boolean),
+    ...(data.warning_events || []).map(e => e.namespace).filter(Boolean),
+  ])].sort()
+
+  // Apply namespace filter
+  const matchNs = (ns) => {
+    if (!nsFilter) return true
+    return ns?.toLowerCase().includes(nsFilter.toLowerCase())
+  }
+  const filteredIncidents = (data.recent_incidents || []).filter(i => matchNs(i.namespace))
+  const filteredEvents = (data.warning_events || []).filter(e => matchNs(e.namespace))
+
+  // Filtered stat counts
+  const filteredFailingPods = nsFilter
+    ? filteredIncidents.filter(i => i.resource_kind === 'Pod').length
+    : h.failing_pods
+  const filteredOpenIncidents = nsFilter
+    ? filteredIncidents.filter(i => i.status === 'open').length
+    : h.open_incidents
+  const filteredPvcIssues = nsFilter
+    ? filteredEvents.filter(e => e.kind === 'PersistentVolumeClaim').length
+    : (data.warning_events || []).filter(e => e.kind === 'PersistentVolumeClaim').length
 
   return (
     <div className="min-h-screen bg-gray-950">
@@ -410,7 +445,7 @@ export default function App() {
             <div>
               <h1 className="text-xl font-bold text-gray-100">ClusterInsight</h1>
               <p className="text-xs text-gray-500">
-                {selectedCluster?.name || 'Dashboard'}
+                {cluster.name}
                 {currentUser.tenant_name ? ` — ${currentUser.tenant_name}` : ''}
               </p>
             </div>
@@ -421,11 +456,11 @@ export default function App() {
               <Clock size={12} />
               {lastRefresh?.toLocaleTimeString()}
             </div>
-            <button onClick={() => setPage('clusters')}
+            <button onClick={() => navigate('/clusters')}
               className="flex items-center gap-2 px-3 py-2 bg-gray-800 hover:bg-gray-700 border border-gray-700 rounded-lg text-sm text-gray-300 transition-colors">
               <Server size={14} /> Clusters
             </button>
-            <button onClick={() => setPage('diagnostics')}
+            <button onClick={() => navigate(`/clusterinfo/monitor/${encodeURIComponent(clusterName)}/diagnostics`)}
               className="flex items-center gap-2 px-3 py-2 bg-gradient-to-r from-blue-600/80 to-purple-600/80 hover:from-blue-600 hover:to-purple-600 border border-blue-500/30 rounded-lg text-sm text-white transition-all shadow-lg shadow-blue-500/10">
               <Stethoscope size={14} /> Diagnostics
             </button>
@@ -444,7 +479,7 @@ export default function App() {
               <span className="text-xs text-gray-500 flex items-center gap-1">
                 <User size={12} />{currentUser.display_name || currentUser.email || ''}
               </span>
-              <button onClick={handleLogout}
+              <button onClick={() => { onLogout(); navigate('/login') }}
                 className="flex items-center gap-1 px-2 py-1.5 text-gray-500 hover:text-red-400 text-xs transition-colors"
                 title="Logout">
                 <LogOut size={14} />
@@ -457,25 +492,38 @@ export default function App() {
       {/* Main Content */}
       <main className="max-w-7xl mx-auto px-6 py-6 space-y-6">
         {/* Namespace Filter Bar */}
-        <div className="flex items-center gap-3 bg-gray-900/60 border border-gray-800 rounded-xl px-4 py-3">
-          <Filter size={16} className="text-gray-500" />
-          <div className="relative flex-1">
-            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500" />
-            <input
-              type="text"
-              placeholder="Filter by namespace..."
+        <div className="bg-gray-900/60 border border-gray-800 rounded-xl px-4 py-3 space-y-2">
+          <div className="flex items-center gap-3">
+            <Filter size={16} className="text-gray-500" />
+            <select
               value={nsFilter}
               onChange={e => setNsFilter(e.target.value)}
-              className="w-full bg-gray-800/60 border border-gray-700/50 rounded-lg pl-9 pr-4 py-1.5 text-sm text-gray-200 placeholder-gray-500 focus:outline-none focus:border-blue-500"
-            />
+              className="bg-gray-800/80 border border-gray-700/50 rounded-lg px-3 py-1.5 text-sm text-gray-200 focus:outline-none focus:border-blue-500 min-w-[200px]"
+            >
+              <option value="">All Namespaces</option>
+              {allNamespaces.map(ns => (
+                <option key={ns} value={ns}>{ns}</option>
+              ))}
+            </select>
+            <div className="relative flex-1">
+              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500" />
+              <input type="text" placeholder="Search namespace..."
+                value={nsFilter} onChange={e => setNsFilter(e.target.value)}
+                className="w-full bg-gray-800/60 border border-gray-700/50 rounded-lg pl-9 pr-4 py-1.5 text-sm text-gray-200 placeholder-gray-500 focus:outline-none focus:border-blue-500" />
+            </div>
+            {nsFilter && (
+              <button onClick={() => setNsFilter('')}
+                className="text-xs text-gray-400 hover:text-white px-2 py-1 bg-gray-800 rounded-md border border-gray-700">
+                Clear
+              </button>
+            )}
+            <span className="text-xs text-gray-500 border-l border-gray-700 pl-3 whitespace-nowrap">{cluster.name}</span>
           </div>
           {nsFilter && (
-            <button onClick={() => setNsFilter('')} className="text-xs text-gray-400 hover:text-white px-2 py-1 bg-gray-800 rounded-md">
-              Clear
-            </button>
-          )}
-          {selectedCluster?.name && (
-            <span className="text-xs text-gray-500 border-l border-gray-700 pl-3">{selectedCluster.name}</span>
+            <div className="text-xs text-blue-400 pl-7">
+              Filtering by: <span className="font-semibold">{nsFilter}</span>
+              {' '} — showing {filteredIncidents.length} incident(s), {filteredEvents.length} event(s)
+            </div>
           )}
         </div>
 
@@ -483,36 +531,97 @@ export default function App() {
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
           <StatCard icon={Server} label="Nodes" value={`${h.healthy_nodes}/${h.total_nodes}`} subValue="Healthy" color="blue" />
           <StatCard icon={Container} label="Pods" value={`${h.running_pods}/${h.total_pods}`} subValue="Running" color="green" />
-          <StatCard icon={XCircle} label="Failing Pods" value={h.failing_pods} color={h.failing_pods > 0 ? 'red' : 'green'} />
-          <StatCard icon={AlertTriangle} label="Incidents" value={h.open_incidents} color={h.open_incidents > 0 ? 'yellow' : 'green'} />
-          <StatCard icon={Database} label="PVCs" value={data.warning_events?.filter(e => e.kind === 'PersistentVolumeClaim').length || 0} subValue="Issues" color="purple" />
+          <StatCard icon={XCircle} label="Failing Pods" value={filteredFailingPods} color={filteredFailingPods > 0 ? 'red' : 'green'} />
+          <StatCard icon={AlertTriangle} label="Incidents" value={filteredOpenIncidents} color={filteredOpenIncidents > 0 ? 'yellow' : 'green'} />
+          <StatCard icon={Database} label="PVCs" value={filteredPvcIssues} subValue="Issues" color="purple" />
         </div>
 
-        {/* AI Summary */}
         <AISummaryPanel summary={data.ai_summary} recommendations={data.recommendations} />
 
-        {/* Two Column Layout */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <IncidentPanel incidents={
-            nsFilter
-              ? data.recent_incidents?.filter(i => i.namespace?.toLowerCase().includes(nsFilter.toLowerCase()))
-              : data.recent_incidents
-          } />
+          <IncidentPanel incidents={filteredIncidents} />
           <NodeStatusPanel nodes={data.nodes} />
         </div>
 
-        {/* Events */}
-        <EventsPanel events={
-          nsFilter
-            ? data.warning_events?.filter(e => e.namespace?.toLowerCase().includes(nsFilter.toLowerCase()))
-            : data.warning_events
-        } />
+        <EventsPanel events={filteredEvents} />
       </main>
 
-      {/* Footer */}
       <footer className="border-t border-gray-800 mt-12 py-6 text-center text-xs text-gray-600">
         ClusterInsight v2.0 — AI-Powered Kubernetes Cluster Monitoring & Diagnostics
       </footer>
     </div>
+  )
+}
+
+// ---------- Cluster Diagnostics Page wrapper ----------
+function ClusterDiagnosticsPage() {
+  const { clusterName } = useParams()
+  const navigate = useNavigate()
+  const [cluster, setCluster] = useState(null)
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    async function resolve() {
+      try {
+        const clusters = await api.listClusters()
+        const found = (clusters || []).find(c => c.name === clusterName)
+        setCluster(found || null)
+      } catch (e) { setCluster(null) }
+      finally { setLoading(false) }
+    }
+    resolve()
+  }, [clusterName])
+
+  if (loading) return <LoadingScreen message="Loading..." />
+  if (!cluster) return <ErrorScreen message="Cluster not found" onRetry={() => navigate('/clusters')} retryLabel="Back" />
+
+  return (
+    <NamespaceDiagnosticPage
+      clusterId={cluster.id}
+      clusterName={cluster.name}
+      onBack={() => navigate(`/clusterinfo/monitor/${encodeURIComponent(clusterName)}`)}
+    />
+  )
+}
+
+// ---------- Clusters Page wrapper (with navigation) ----------
+function ClustersPageWrapper({ currentUser, onLogout }) {
+  const navigate = useNavigate()
+  return (
+    <ClustersPage
+      onSelectCluster={(cluster) => navigate(`/clusterinfo/monitor/${encodeURIComponent(cluster.name)}`)}
+      tenantName={currentUser.tenant_name || ''}
+      onLogout={() => { onLogout(); navigate('/login') }}
+    />
+  )
+}
+
+// ---------- Main App with Routes ----------
+export default function App() {
+  const { authenticated, currentUser, login, logout } = useAuth()
+  const navigate = useNavigate()
+
+  const handleLogin = (authData) => {
+    login(authData)
+    navigate('/clusters')
+  }
+
+  if (!authenticated) {
+    return (
+      <Routes>
+        <Route path="/login" element={<LoginPage onLogin={handleLogin} />} />
+        <Route path="*" element={<Navigate to="/login" replace />} />
+      </Routes>
+    )
+  }
+
+  return (
+    <Routes>
+      <Route path="/clusters" element={<ClustersPageWrapper currentUser={currentUser} onLogout={logout} />} />
+      <Route path="/clusterinfo/monitor/:clusterName" element={<ClusterMonitorPage currentUser={currentUser} onLogout={logout} />} />
+      <Route path="/clusterinfo/monitor/:clusterName/diagnostics" element={<ClusterDiagnosticsPage />} />
+      <Route path="/login" element={<Navigate to="/clusters" replace />} />
+      <Route path="*" element={<Navigate to="/clusters" replace />} />
+    </Routes>
   )
 }

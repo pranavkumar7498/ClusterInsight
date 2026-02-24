@@ -2,10 +2,10 @@ import { useState, useEffect } from 'react'
 import { api } from '../api'
 import {
   Server, Plus, Trash2, Wifi, WifiOff, RefreshCw, Eye, EyeOff,
-  Key, FileText, ArrowRight, CheckCircle2, AlertTriangle, X, Search
+  Key, FileText, ArrowRight, CheckCircle2, AlertTriangle, X, Search, LogOut
 } from 'lucide-react'
 
-export default function ClustersPage({ onSelectCluster, tenantName }) {
+export default function ClustersPage({ onSelectCluster, tenantName, onLogout }) {
   const [clusters, setClusters] = useState([])
   const [loading, setLoading] = useState(true)
   const [showAdd, setShowAdd] = useState(false)
@@ -49,10 +49,19 @@ export default function ClustersPage({ onSelectCluster, tenantName }) {
               {tenantName ? `Organization: ${tenantName}` : 'Manage your Kubernetes clusters'}
             </p>
           </div>
-          <button onClick={() => setShowAdd(true)}
-            className="flex items-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg font-medium transition-colors">
-            <Plus size={16} /> Add Cluster
-          </button>
+          <div className="flex items-center gap-3">
+            <button onClick={() => setShowAdd(true)}
+              className="flex items-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg font-medium transition-colors">
+              <Plus size={16} /> Add Cluster
+            </button>
+            {onLogout && (
+              <button onClick={onLogout}
+                className="flex items-center gap-2 px-3 py-2.5 bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-400 hover:text-red-400 rounded-lg text-sm transition-colors"
+                title="Logout">
+                <LogOut size={16} />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Cluster list */}

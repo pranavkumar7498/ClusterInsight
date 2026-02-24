@@ -231,7 +231,7 @@ export default function NamespaceDiagnosticPage({ clusterId, clusterName, onBack
     async function load() {
       try {
         setLoading(true)
-        const data = await api.listNamespaces()
+        const data = await api.listNamespaces(clusterId)
         setNamespaces(data.namespaces || [])
         if (data.namespaces?.length > 0) {
           setSelectedNs(data.namespaces[0])
@@ -251,7 +251,7 @@ export default function NamespaceDiagnosticPage({ clusterId, clusterName, onBack
     async function loadNs() {
       try {
         const [dashboard, diagnostics] = await Promise.all([
-          api.nsDashboard(selectedNs),
+          api.nsDashboard(selectedNs, clusterId),
           api.nsDiagnostics(selectedNs, 10),
         ])
         setNsDashboard(dashboard)
@@ -269,7 +269,7 @@ export default function NamespaceDiagnosticPage({ clusterId, clusterName, onBack
     setDiagLoading(true)
     setError(null)
     try {
-      const report = await api.runDiagnostic(selectedNs)
+      const report = await api.runDiagnostic(selectedNs, clusterId)
       setDiagnosticReport(report)
       // Refresh past diagnostics
       const diagnostics = await api.nsDiagnostics(selectedNs, 10)
@@ -464,7 +464,7 @@ export default function NamespaceDiagnosticPage({ clusterId, clusterName, onBack
       </main>
 
       <footer className="border-t border-gray-800 mt-12 py-6 text-center text-xs text-gray-600">
-        ClusterInsight v2.0 — AI-Powered Namespace Diagnostics & Remedies
+        ClusterInsight- AI-Powered Kubernetes Cluster Monitoring & Diagnostics
       </footer>
     </div>
   )

@@ -22,10 +22,10 @@ from backend.database import (
     save_diagnostic_report, get_diagnostic_report, list_diagnostic_reports, get_latest_remedies,
     register_tenant, verify_user, create_session, validate_session,
     list_clusters, get_cluster, add_cluster, update_cluster, delete_cluster,
-    get_active_cluster,
+    get_active_cluster, list_all_active_clusters,
 )
-from backend.k8s_collector import get_collector
-from backend.log_aggregator import get_log_aggregator, build_structured_context
+from backend.k8s_collector import K8sDataCollector, DemoDataCollector
+from backend.log_aggregator import LogAggregator, DemoLogAggregator, build_structured_context
 from backend.llm_engine import get_llm_engine
 from backend.alerting import alert_manager
 from backend.models import (
@@ -39,58 +39,98 @@ logging.basicConfig(
 )
 logger = logging.getLogger("cluster_insight")
 
-# ---------- Global State ----------
+# ---------- Global State (per-cluster) ----------
 
-_collector = None
-_log_agg = None
+# Keyed by cluster_id
+_collectors: dict = {}      # cluster_id -> K8sDataCollector
+_log_aggs: dict = {}        # cluster_id -> LogAggregator
+_snapshots: dict = {}       # cluster_id -> ClusterSnapshot
+_contexts: dict = {}        # cluster_id -> StructuredContext
+_analyses: dict = {}        # cluster_id -> AIAnalysis
 _llm_engine = None
-_latest_snapshot: Optional[ClusterSnapshot] = None
-_latest_context: Optional[StructuredContext] = None
-_latest_analysis: Optional[AIAnalysis] = None
 _background_task = None
 
 
-async def _run_pipeline():
-    """Main monitoring pipeline: collect → aggregate → analyze → alert."""
-    global _latest_snapshot, _latest_context, _latest_analysis
+def _get_or_create_collector(cluster_cfg: dict):
+    """Get or create a per-cluster collector instance."""
+    cid = cluster_cfg["id"]
+    if cid not in _collectors:
+        if settings.DEMO_MODE:
+            _collectors[cid] = DemoDataCollector()
+        else:
+            _collectors[cid] = K8sDataCollector(cluster_cfg)
+    return _collectors[cid]
 
-    # Skip if no cluster is configured yet
-    active = get_active_cluster()
-    if not active:
-        logger.info("Pipeline skipped — no cluster configured yet. Waiting for user to add one.")
-        return
 
-    logger.info("Running ClusterInsight pipeline...")
+def _get_or_create_log_agg(cluster_cfg: dict):
+    """Get or create a per-cluster log aggregator instance."""
+    cid = cluster_cfg["id"]
+    if cid not in _log_aggs:
+        if settings.DEMO_MODE:
+            _log_aggs[cid] = DemoLogAggregator()
+        else:
+            _log_aggs[cid] = LogAggregator(cluster_cfg)
+    return _log_aggs[cid]
+
+
+def _get_cluster_state(cluster_id: str = None):
+    """Get (snapshot, context, analysis) for a cluster. If no cluster_id, use first available."""
+    if cluster_id and cluster_id in _snapshots:
+        return _snapshots.get(cluster_id), _contexts.get(cluster_id), _analyses.get(cluster_id)
+    # Fallback: first available cluster
+    if _snapshots:
+        first_id = next(iter(_snapshots))
+        return _snapshots.get(first_id), _contexts.get(first_id), _analyses.get(first_id)
+    return None, None, None
+
+
+async def _run_pipeline_for_cluster(cluster_cfg: dict):
+    """Run the monitoring pipeline for a single cluster."""
+    cid = cluster_cfg["id"]
+    cname = cluster_cfg.get("name", cid[:8])
+
     try:
+        collector = _get_or_create_collector(cluster_cfg)
+        log_agg = _get_or_create_log_agg(cluster_cfg)
+
         # Step 1: Collect K8s data
-        _latest_snapshot = _collector.collect_snapshot()
+        snapshot = collector.collect_snapshot()
+        _snapshots[cid] = snapshot
         logger.info(
-            f"Collected: {len(_latest_snapshot.pods)} pods, "
-            f"{len(_latest_snapshot.nodes)} nodes, "
-            f"{len(_latest_snapshot.events)} events"
+            f"[{cname}] Collected: {len(snapshot.pods)} pods, "
+            f"{len(snapshot.nodes)} nodes, {len(snapshot.events)} events"
         )
 
         # Step 2: Collect logs & build context
-        pod_logs = _log_agg.collect_failing_pod_logs(_latest_snapshot)
-        _latest_context = build_structured_context(_latest_snapshot, pod_logs)
-        logger.info(f"Context built: health={_latest_context.cluster_health}")
+        pod_logs = log_agg.collect_failing_pod_logs(snapshot)
+        context = build_structured_context(snapshot, pod_logs)
+        _contexts[cid] = context
+        logger.info(f"[{cname}] Context built: health={context.cluster_health}")
 
         # Step 3: AI analysis
-        _latest_analysis = _llm_engine.analyze(_latest_context)
-        logger.info(
-            f"Analysis complete: {_latest_analysis.overall_health}, "
-            f"{len(_latest_analysis.incidents)} incidents"
-        )
+        analysis = _llm_engine.analyze(context)
+        _analyses[cid] = analysis
+        logger.info(f"[{cname}] Analysis: {analysis.overall_health}, {len(analysis.incidents)} incidents")
 
         # Step 4: Send alerts
-        await alert_manager.send_alerts(_latest_analysis.incidents)
+        await alert_manager.send_alerts(analysis.incidents)
 
     except Exception as e:
-        logger.error(f"Pipeline error: {e}", exc_info=True)
+        logger.error(f"[{cname}] Pipeline error: {e}", exc_info=True)
+
+
+async def _run_pipeline():
+    """Run the monitoring pipeline for ALL active clusters."""
+    clusters = list_all_active_clusters()
+    if not clusters:
+        logger.info("Pipeline skipped — no cluster configured yet. Waiting for user to add one.")
+        return
+    for cfg in clusters:
+        await _run_pipeline_for_cluster(cfg)
 
 
 async def _background_loop():
-    """Periodically run the monitoring pipeline."""
+    """Periodically run the monitoring pipeline for all clusters."""
     while True:
         await _run_pipeline()
         await asyncio.sleep(settings.COLLECTOR_INTERVAL)
@@ -98,7 +138,7 @@ async def _background_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _collector, _log_agg, _llm_engine, _background_task
+    global _llm_engine, _background_task
 
     logger.info("=" * 60)
     logger.info("  ClusterInsight Starting Up")
@@ -110,9 +150,7 @@ async def lifespan(app: FastAPI):
     # Initialize database
     init_db()
 
-    # Initialize components (collector will read cluster config from DB dynamically)
-    _collector = get_collector()
-    _log_agg = get_log_aggregator()
+    # Initialize LLM engine (collectors are created per-cluster on demand)
     _llm_engine = get_llm_engine()
 
     # Run initial pipeline (will skip gracefully if no cluster in DB)
@@ -270,15 +308,13 @@ async def api_add_cluster(request: Request):
     # Auto-validate connectivity
     test_result = await _do_test_cluster(result["id"], user["tenant_id"])
 
-    # Reset collector to pick up new cluster and run pipeline immediately
-    global _collector, _log_agg
-    _collector = get_collector()
-    _collector.reset()
-    _log_agg = get_log_aggregator()
-    _log_agg.reset()
-
-    # Run pipeline now so dashboard has data immediately
-    await _run_pipeline()
+    # Run pipeline for this specific cluster so dashboard has data immediately
+    cluster_cfg = get_cluster(result["id"], user["tenant_id"])
+    if cluster_cfg:
+        # Remove any stale cached collector for this cluster
+        _collectors.pop(result["id"], None)
+        _log_aggs.pop(result["id"], None)
+        await _run_pipeline_for_cluster(cluster_cfg)
 
     return {"status": "created", "cluster": result, "connection_test": test_result}
 
@@ -376,13 +412,11 @@ async def _do_test_cluster(cluster_id: str, tenant_id: str) -> dict:
 
 
 @app.get("/api/dashboard", response_model=DashboardResponse)
-def get_dashboard():
+def get_dashboard(cluster_id: Optional[str] = Query(None)):
     """Main dashboard endpoint: cluster health + incidents + AI summary."""
-    if not _latest_snapshot or not _latest_analysis:
-        raise HTTPException(status_code=503, detail="Pipeline not yet initialized")
-
-    ctx = _latest_context
-    analysis = _latest_analysis
+    snapshot, ctx, analysis = _get_cluster_state(cluster_id)
+    if not snapshot or not analysis:
+        raise HTTPException(status_code=503, detail="Pipeline not yet initialized for this cluster")
 
     health = ClusterHealthResponse(
         health=analysis.overall_health,
@@ -400,26 +434,28 @@ def get_dashboard():
         recent_incidents=analysis.incidents[:10],
         ai_summary=analysis.summary,
         recommendations=analysis.recommendations,
-        nodes=_latest_snapshot.nodes,
-        warning_events=[e for e in _latest_snapshot.events if e.event_type == "Warning"],
+        nodes=snapshot.nodes,
+        warning_events=[e for e in snapshot.events if e.event_type == "Warning"],
         last_analysis=analysis.timestamp,
     )
 
 
 @app.get("/api/cluster/snapshot")
-def get_cluster_snapshot():
+def get_cluster_snapshot(cluster_id: Optional[str] = Query(None)):
     """Raw cluster snapshot data."""
-    if not _latest_snapshot:
+    snapshot, _, _ = _get_cluster_state(cluster_id)
+    if not snapshot:
         raise HTTPException(status_code=503, detail="No snapshot available")
-    return _latest_snapshot.model_dump()
+    return snapshot.model_dump()
 
 
 @app.get("/api/cluster/context")
-def get_cluster_context():
+def get_cluster_context(cluster_id: Optional[str] = Query(None)):
     """Structured context sent to AI."""
-    if not _latest_context:
+    _, ctx, _ = _get_cluster_state(cluster_id)
+    if not ctx:
         raise HTTPException(status_code=503, detail="No context available")
-    return _latest_context.model_dump()
+    return ctx.model_dump()
 
 
 @app.get("/api/incidents", response_model=IncidentResponse)
@@ -455,9 +491,10 @@ def export_incidents(
     if namespace:
         all_incidents = [i for i in all_incidents if i.get("namespace") == namespace]
     # Also include live incidents from latest analysis
+    _, _, cur_analysis = _get_cluster_state()
     live_incidents = []
-    if _latest_analysis:
-        for inc in _latest_analysis.incidents:
+    if cur_analysis:
+        for inc in cur_analysis.incidents:
             d = inc.model_dump()
             d["severity"] = d["severity"].value if hasattr(d["severity"], "value") else d["severity"]
             d["status"] = d["status"].value if hasattr(d["status"], "value") else d["status"]
@@ -466,7 +503,7 @@ def export_incidents(
             live_incidents.append(d)
     export_data = {
         "export_timestamp": datetime.utcnow().isoformat(),
-        "cluster_health": _latest_analysis.overall_health if _latest_analysis else "unknown",
+        "cluster_health": cur_analysis.overall_health if cur_analysis else "unknown",
         "filters": {"status": status, "namespace": namespace},
         "live_incidents": live_incidents,
         "stored_incidents": all_incidents,
@@ -492,49 +529,55 @@ def get_latest_analysis_endpoint():
 async def trigger_analysis():
     """Manually trigger a new analysis cycle."""
     await _run_pipeline()
-    if _latest_analysis:
+    _, _, cur_analysis = _get_cluster_state()
+    if cur_analysis:
         return {
             "status": "completed",
-            "overall_health": _latest_analysis.overall_health,
-            "incidents_found": len(_latest_analysis.incidents),
-            "timestamp": _latest_analysis.timestamp.isoformat(),
+            "overall_health": cur_analysis.overall_health,
+            "incidents_found": len(cur_analysis.incidents),
+            "timestamp": cur_analysis.timestamp.isoformat(),
         }
     raise HTTPException(status_code=500, detail="Analysis failed")
 
 
 @app.get("/api/pods")
-def list_pods():
-    if not _latest_snapshot:
+def list_pods(cluster_id: Optional[str] = Query(None)):
+    snapshot, _, _ = _get_cluster_state(cluster_id)
+    if not snapshot:
         raise HTTPException(status_code=503, detail="No data")
-    return [p.model_dump() for p in _latest_snapshot.pods]
+    return [p.model_dump() for p in snapshot.pods]
 
 
 @app.get("/api/nodes")
-def list_nodes():
-    if not _latest_snapshot:
+def list_nodes(cluster_id: Optional[str] = Query(None)):
+    snapshot, _, _ = _get_cluster_state(cluster_id)
+    if not snapshot:
         raise HTTPException(status_code=503, detail="No data")
-    return [n.model_dump() for n in _latest_snapshot.nodes]
+    return [n.model_dump() for n in snapshot.nodes]
 
 
 @app.get("/api/deployments")
-def list_deployments():
-    if not _latest_snapshot:
+def list_deployments(cluster_id: Optional[str] = Query(None)):
+    snapshot, _, _ = _get_cluster_state(cluster_id)
+    if not snapshot:
         raise HTTPException(status_code=503, detail="No data")
-    return [d.model_dump() for d in _latest_snapshot.deployments]
+    return [d.model_dump() for d in snapshot.deployments]
 
 
 @app.get("/api/events")
-def list_events():
-    if not _latest_snapshot:
+def list_events(cluster_id: Optional[str] = Query(None)):
+    snapshot, _, _ = _get_cluster_state(cluster_id)
+    if not snapshot:
         raise HTTPException(status_code=503, detail="No data")
-    return [e.model_dump() for e in _latest_snapshot.events]
+    return [e.model_dump() for e in snapshot.events]
 
 
 @app.get("/api/pvcs")
-def list_pvcs():
-    if not _latest_snapshot:
+def list_pvcs(cluster_id: Optional[str] = Query(None)):
+    snapshot, _, _ = _get_cluster_state(cluster_id)
+    if not snapshot:
         raise HTTPException(status_code=503, detail="No data")
-    return [p.model_dump() for p in _latest_snapshot.pvcs]
+    return [p.model_dump() for p in snapshot.pvcs]
 
 
 # ---------- Namespace Monitoring & Diagnostics ----------
@@ -565,23 +608,25 @@ def _filter_snapshot_by_namespace(snapshot: ClusterSnapshot, namespace: str) -> 
 
 
 @app.get("/api/namespaces")
-def get_namespaces():
+def get_namespaces(cluster_id: Optional[str] = Query(None)):
     """List all namespaces detected in the current cluster snapshot."""
-    if not _latest_snapshot:
+    snapshot, _, _ = _get_cluster_state(cluster_id)
+    if not snapshot:
         raise HTTPException(status_code=503, detail="No data")
-    return {"namespaces": _get_namespaces_from_snapshot(_latest_snapshot)}
+    return {"namespaces": _get_namespaces_from_snapshot(snapshot)}
 
 
 @app.get("/api/namespaces/{namespace}/dashboard")
-def namespace_dashboard(namespace: str):
+def namespace_dashboard(namespace: str, cluster_id: Optional[str] = Query(None)):
     """Get a namespace-scoped view of resources and health."""
-    if not _latest_snapshot:
+    snapshot, _, analysis = _get_cluster_state(cluster_id)
+    if not snapshot:
         raise HTTPException(status_code=503, detail="No data")
 
-    ns_snapshot = _filter_snapshot_by_namespace(_latest_snapshot, namespace)
+    ns_snapshot = _filter_snapshot_by_namespace(snapshot, namespace)
     ns_incidents = []
-    if _latest_analysis:
-        ns_incidents = [i for i in _latest_analysis.incidents if i.namespace == namespace]
+    if analysis:
+        ns_incidents = [i for i in analysis.incidents if i.namespace == namespace]
 
     return {
         "namespace": namespace,
@@ -605,14 +650,24 @@ def namespace_dashboard(namespace: str):
 
 
 @app.post("/api/namespaces/{namespace}/diagnose")
-async def run_namespace_diagnostic(namespace: str):
+async def run_namespace_diagnostic(namespace: str, cluster_id: Optional[str] = Query(None)):
     """Run an on-demand diagnostic for a specific namespace.
     Collects resource health, performs RCA, and returns recommended fixes."""
-    if not _latest_snapshot:
+    snapshot, _, _ = _get_cluster_state(cluster_id)
+    if not snapshot:
         raise HTTPException(status_code=503, detail="No snapshot available")
 
-    ns_snapshot = _filter_snapshot_by_namespace(_latest_snapshot, namespace)
-    pod_logs = _log_agg.collect_failing_pod_logs(ns_snapshot)
+    # Find the right log aggregator for this cluster
+    log_agg = None
+    if cluster_id and cluster_id in _log_aggs:
+        log_agg = _log_aggs[cluster_id]
+    elif _log_aggs:
+        log_agg = next(iter(_log_aggs.values()))
+    else:
+        log_agg = DemoLogAggregator() if settings.DEMO_MODE else LogAggregator()
+
+    ns_snapshot = _filter_snapshot_by_namespace(snapshot, namespace)
+    pod_logs = log_agg.collect_failing_pod_logs(ns_snapshot)
     context = build_structured_context(ns_snapshot, pod_logs)
 
     analysis = _llm_engine.analyze(context)

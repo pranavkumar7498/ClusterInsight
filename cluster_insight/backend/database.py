@@ -540,6 +540,16 @@ def get_active_cluster(tenant_id: str = None) -> Optional[dict]:
         db.close()
 
 
+def list_all_active_clusters() -> list:
+    """Return ALL active clusters across all tenants (for the background pipeline)."""
+    db = SessionLocal()
+    try:
+        rows = db.query(Cluster).filter(Cluster.is_active == True).all()
+        return [_cluster_dict(r) for r in rows]
+    finally:
+        db.close()
+
+
 def seed_cluster_from_env():
     """On first run, seed a cluster from .env values if no clusters exist."""
     db = SessionLocal()

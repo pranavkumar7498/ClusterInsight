@@ -41,13 +41,13 @@ export const api = {
   testReachability: (api_server) =>
     request('/clusters/test-reachability', { method: 'POST', body: JSON.stringify({ api_server }) }),
 
-  // Dashboard
-  dashboard: () => request('/dashboard'),
+  // Dashboard (cluster_id scoped)
+  dashboard: (clusterId) => request(`/dashboard${clusterId ? '?cluster_id=' + clusterId : ''}`),
 
-  // Namespace diagnostics
-  listNamespaces: () => request('/namespaces'),
-  nsDashboard: (ns) => request(`/namespaces/${ns}/dashboard`),
-  runDiagnostic: (ns) => request(`/namespaces/${ns}/diagnose`, { method: 'POST' }),
+  // Namespace diagnostics (cluster_id scoped)
+  listNamespaces: (clusterId) => request(`/namespaces${clusterId ? '?cluster_id=' + clusterId : ''}`),
+  nsDashboard: (ns, clusterId) => request(`/namespaces/${ns}/dashboard${clusterId ? '?cluster_id=' + clusterId : ''}`),
+  runDiagnostic: (ns, clusterId) => request(`/namespaces/${ns}/diagnose${clusterId ? '?cluster_id=' + clusterId : ''}`, { method: 'POST' }),
   nsDiagnostics: (ns, limit = 20) => request(`/namespaces/${ns}/diagnostics?limit=${limit}`),
   getDiagnostic: (reportId) => request(`/diagnostics/${reportId}`),
 

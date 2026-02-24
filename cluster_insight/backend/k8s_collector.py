@@ -25,9 +25,14 @@ except ImportError:
 
 
 class K8sDataCollector:
-    """Collects snapshots of K8s cluster resources."""
+    """Collects snapshots of K8s cluster resources.
+    
+    Each instance is bound to a specific cluster config dict.
+    """
 
-    def __init__(self):
+    def __init__(self, cluster_cfg: dict = None):
+        self._cluster_cfg = cluster_cfg
+        self._api_client = None
         self._core_v1 = None
         self._apps_v1 = None
         self._initialized = False
@@ -35,6 +40,12 @@ class K8sDataCollector:
     def reset(self):
         """Force re-initialization on next call (used when admin updates config)."""
         self._initialized = False
+        if self._api_client:
+            try:
+                self._api_client.close()
+            except Exception:
+                pass
+        self._api_client = None
         self._core_v1 = None
         self._apps_v1 = None
 
@@ -45,45 +56,47 @@ class K8sDataCollector:
             raise RuntimeError("kubernetes package not installed")
         if settings.K8S_IN_CLUSTER:
             k8s_config.load_incluster_config()
+            self._core_v1 = client.CoreV1Api()
+            self._apps_v1 = client.AppsV1Api()
+            self._initialized = True
+            return
+
+        cfg = self._cluster_cfg
+        if not cfg:
+            raise RuntimeError("No cluster config provided to collector")
+
+        conn_type = cfg.get("connection_type", "token")
+
+        if conn_type == "kubeconfig" and cfg.get("kubeconfig_data"):
+            import tempfile, os
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".yaml", mode="w")
+            tmp.write(cfg["kubeconfig_data"])
+            tmp.close()
+            try:
+                self._api_client = k8s_config.new_client_from_config(config_file=tmp.name)
+                logger.info(f"Connected to K8s via kubeconfig (cluster: {cfg.get('name', '?')})")
+            finally:
+                os.unlink(tmp.name)
         else:
-            # Read cluster config ONLY from DB (no .env fallback)
-            from backend.database import get_active_cluster
-            db_cfg = get_active_cluster()
+            api_server = cfg.get("api_server", "")
+            bearer_token = cfg.get("bearer_token", "")
+            skip_tls = cfg.get("skip_tls_verify", True)
 
-            if not db_cfg:
-                raise RuntimeError("No cluster configured — add one via the UI")
+            if not api_server or not bearer_token:
+                raise RuntimeError(f"Cluster '{cfg.get('name', '?')}' has no api_server or token")
 
-            conn_type = db_cfg.get("connection_type", "token")
+            configuration = client.Configuration()
+            configuration.host = api_server
+            configuration.api_key = {"authorization": f"Bearer {bearer_token}"}
+            if skip_tls:
+                configuration.verify_ssl = False
+                import urllib3
+                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            self._api_client = client.ApiClient(configuration)
+            logger.info(f"Connected to K8s via API server: {api_server} (cluster: {cfg.get('name', '?')})")
 
-            if conn_type == "kubeconfig" and db_cfg.get("kubeconfig_data"):
-                import tempfile, os
-                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".yaml", mode="w")
-                tmp.write(db_cfg["kubeconfig_data"])
-                tmp.close()
-                try:
-                    k8s_config.load_kube_config(config_file=tmp.name)
-                    logger.info("Connected to K8s via kubeconfig from DB")
-                finally:
-                    os.unlink(tmp.name)
-            else:
-                api_server = db_cfg.get("api_server", "")
-                bearer_token = db_cfg.get("bearer_token", "")
-                skip_tls = db_cfg.get("skip_tls_verify", True)
-
-                if not api_server or not bearer_token:
-                    raise RuntimeError("Cluster in DB has no api_server or token")
-
-                configuration = client.Configuration()
-                configuration.host = api_server
-                configuration.api_key = {"authorization": f"Bearer {bearer_token}"}
-                if skip_tls:
-                    configuration.verify_ssl = False
-                    import urllib3
-                    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-                client.Configuration.set_default(configuration)
-                logger.info(f"Connected to K8s via API server: {api_server}")
-        self._core_v1 = client.CoreV1Api()
-        self._apps_v1 = client.AppsV1Api()
+        self._core_v1 = client.CoreV1Api(self._api_client)
+        self._apps_v1 = client.AppsV1Api(self._api_client)
         self._initialized = True
 
     # ---------- Pods ----------
