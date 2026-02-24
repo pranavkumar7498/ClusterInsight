@@ -1,0 +1,62 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cluster-insight
+  namespace: monitoring
+  labels:
+    app: cluster-insight
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cluster-insight
+  template:
+    metadata:
+      labels:
+        app: cluster-insight
+    spec:
+      serviceAccountName: cluster-insight
+      containers:
+        - name: backend
+          image: cluster-insight-backend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http-api
+          envFrom:
+            - configMapRef:
+                name: cluster-insight-config
+            - secretRef:
+                name: cluster-insight-secrets
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+        - name: frontend
+          image: cluster-insight-frontend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+              name: http-ui
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi

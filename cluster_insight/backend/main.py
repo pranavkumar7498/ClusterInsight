@@ -1,0 +1,737 @@
+"""
+ClusterInsight — Main FastAPI Application
+Combines K8s data collection, log aggregation, AI analysis, and alerting
+into a single API serving the dashboard.
+"""
+
+import asyncio
+import logging
+import json
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Query, Request, Depends
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse
+
+from backend.config import settings
+from backend.database import (
+    init_db, get_incidents, update_incident_status, get_latest_analysis,
+    save_diagnostic_report, get_diagnostic_report, list_diagnostic_reports, get_latest_remedies,
+    register_tenant, verify_user, create_session, validate_session,
+    list_clusters, get_cluster, add_cluster, update_cluster, delete_cluster,
+    get_active_cluster,
+)
+from backend.k8s_collector import get_collector
+from backend.log_aggregator import get_log_aggregator, build_structured_context
+from backend.llm_engine import get_llm_engine
+from backend.alerting import alert_manager
+from backend.models import (
+    ClusterSnapshot, StructuredContext, AIAnalysis,
+    ClusterHealthResponse, DashboardResponse, IncidentResponse,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+)
+logger = logging.getLogger("cluster_insight")
+
+# ---------- Global State ----------
+
+_collector = None
+_log_agg = None
+_llm_engine = None
+_latest_snapshot: Optional[ClusterSnapshot] = None
+_latest_context: Optional[StructuredContext] = None
+_latest_analysis: Optional[AIAnalysis] = None
+_background_task = None
+
+
+async def _run_pipeline():
+    """Main monitoring pipeline: collect → aggregate → analyze → alert."""
+    global _latest_snapshot, _latest_context, _latest_analysis
+
+    # Skip if no cluster is configured yet
+    active = get_active_cluster()
+    if not active:
+        logger.info("Pipeline skipped — no cluster configured yet. Waiting for user to add one.")
+        return
+
+    logger.info("Running ClusterInsight pipeline...")
+    try:
+        # Step 1: Collect K8s data
+        _latest_snapshot = _collector.collect_snapshot()
+        logger.info(
+            f"Collected: {len(_latest_snapshot.pods)} pods, "
+            f"{len(_latest_snapshot.nodes)} nodes, "
+            f"{len(_latest_snapshot.events)} events"
+        )
+
+        # Step 2: Collect logs & build context
+        pod_logs = _log_agg.collect_failing_pod_logs(_latest_snapshot)
+        _latest_context = build_structured_context(_latest_snapshot, pod_logs)
+        logger.info(f"Context built: health={_latest_context.cluster_health}")
+
+        # Step 3: AI analysis
+        _latest_analysis = _llm_engine.analyze(_latest_context)
+        logger.info(
+            f"Analysis complete: {_latest_analysis.overall_health}, "
+            f"{len(_latest_analysis.incidents)} incidents"
+        )
+
+        # Step 4: Send alerts
+        await alert_manager.send_alerts(_latest_analysis.incidents)
+
+    except Exception as e:
+        logger.error(f"Pipeline error: {e}", exc_info=True)
+
+
+async def _background_loop():
+    """Periodically run the monitoring pipeline."""
+    while True:
+        await _run_pipeline()
+        await asyncio.sleep(settings.COLLECTOR_INTERVAL)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _collector, _log_agg, _llm_engine, _background_task
+
+    logger.info("=" * 60)
+    logger.info("  ClusterInsight Starting Up")
+    logger.info(f"  Demo Mode: {settings.DEMO_MODE}")
+    logger.info(f"  LLM Model: {settings.LLM_MODEL}")
+    logger.info(f"  Collector Interval: {settings.COLLECTOR_INTERVAL}s")
+    logger.info("=" * 60)
+
+    # Initialize database
+    init_db()
+
+    # Initialize components (collector will read cluster config from DB dynamically)
+    _collector = get_collector()
+    _log_agg = get_log_aggregator()
+    _llm_engine = get_llm_engine()
+
+    # Run initial pipeline (will skip gracefully if no cluster in DB)
+    await _run_pipeline()
+
+    # Start background loop
+    _background_task = asyncio.create_task(_background_loop())
+
+    yield
+
+    # Shutdown
+    if _background_task:
+        _background_task.cancel()
+        try:
+            await _background_task
+        except asyncio.CancelledError:
+            pass
+    logger.info("ClusterInsight shut down.")
+
+
+# ---------- FastAPI App ----------
+
+app = FastAPI(
+    title="ClusterInsight",
+    description="AI-Powered Kubernetes Cluster Monitoring & Diagnostics",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------- Auth helpers ----------
+
+def _get_current_user(request: Request) -> dict:
+    """Extract and validate session token from Authorization header."""
+    auth = request.headers.get("Authorization", "")
+    token = auth.replace("Bearer ", "") if auth.startswith("Bearer ") else ""
+    user = validate_session(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    return user
+
+
+# ---------- API Endpoints ----------
+
+@app.get("/api/health")
+def api_health():
+    return {"status": "ok", "demo_mode": settings.DEMO_MODE, "timestamp": datetime.utcnow().isoformat()}
+
+
+# ---------- Auth Endpoints ----------
+
+@app.post("/api/auth/register")
+async def api_register(request: Request):
+    """Register a new organization (tenant) + admin user."""
+    body = await request.json()
+    org_name = body.get("org_name", "").strip()
+    org_slug = body.get("org_slug", "").strip().lower()
+    email = body.get("email", "").strip()
+    password = body.get("password", "")
+    display_name = body.get("display_name", "").strip()
+
+    if not org_name or not org_slug:
+        raise HTTPException(400, "org_name and org_slug are required")
+    if not email or not password:
+        raise HTTPException(400, "email and password are required")
+    if len(password) < 6:
+        raise HTTPException(400, "Password must be at least 6 characters")
+
+    try:
+        result = register_tenant(
+            name=org_name, slug=org_slug,
+            admin_email=email, admin_password=password,
+            admin_name=display_name,
+        )
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+    # Auto-login after registration
+    user_info = result["user"]
+    tenant_info = result["tenant"]
+    token = create_session(user_info["id"], tenant_info["id"], user_info["email"], user_info["role"])
+    return {
+        "token": token,
+        "user": {**user_info, "tenant_id": tenant_info["id"], "tenant_name": tenant_info["name"], "tenant_slug": tenant_info["slug"]},
+        "tenant": tenant_info,
+    }
+
+
+@app.post("/api/auth/login")
+async def api_login(request: Request):
+    """Login with email + password."""
+    body = await request.json()
+    email = body.get("email", "").strip()
+    password = body.get("password", "")
+    if not email or not password:
+        raise HTTPException(400, "email and password are required")
+    user = verify_user(email, password)
+    if not user:
+        raise HTTPException(401, "Invalid email or password")
+    token = create_session(user["id"], user["tenant_id"], user["email"], user["role"])
+    return {
+        "token": token,
+        "user": user,
+    }
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request):
+    user = _get_current_user(request)
+    return {"email": user["email"], "tenant_id": user["tenant_id"], "role": user["role"], "authenticated": True}
+
+
+# ---------- Cluster CRUD Endpoints (multi-cluster per tenant) ----------
+
+@app.get("/api/clusters")
+def api_list_clusters(request: Request):
+    user = _get_current_user(request)
+    return list_clusters(user["tenant_id"])
+
+
+@app.post("/api/clusters")
+async def api_add_cluster(request: Request):
+    """Add a new cluster to the tenant."""
+    user = _get_current_user(request)
+    body = await request.json()
+    name = body.get("name", "").strip()
+    api_server = body.get("api_server", "").strip()
+    conn_type = body.get("connection_type", "token")
+    bearer_token = body.get("bearer_token", "").strip()
+    kubeconfig_data = body.get("kubeconfig_data", "").strip()
+    skip_tls = body.get("skip_tls_verify", True)
+    watch_all = body.get("watch_all_namespaces", True)
+    ns_filter = body.get("namespace_filter", "")
+
+    if not name:
+        raise HTTPException(400, "Cluster name is required")
+    if conn_type == "token" and not api_server:
+        raise HTTPException(400, "api_server is required for token auth")
+
+    result = add_cluster(
+        tenant_id=user["tenant_id"], name=name, api_server=api_server,
+        connection_type=conn_type, bearer_token=bearer_token,
+        kubeconfig_data=kubeconfig_data, skip_tls_verify=skip_tls,
+        watch_all_namespaces=watch_all, namespace_filter=ns_filter,
+    )
+
+    # Auto-validate connectivity
+    test_result = await _do_test_cluster(result["id"], user["tenant_id"])
+
+    # Reset collector to pick up new cluster and run pipeline immediately
+    global _collector, _log_agg
+    _collector = get_collector()
+    _collector.reset()
+    _log_agg = get_log_aggregator()
+    _log_agg.reset()
+
+    # Run pipeline now so dashboard has data immediately
+    await _run_pipeline()
+
+    return {"status": "created", "cluster": result, "connection_test": test_result}
+
+
+@app.put("/api/clusters/{cluster_id}")
+async def api_update_cluster(cluster_id: str, request: Request):
+    user = _get_current_user(request)
+    body = await request.json()
+    allowed = ["name", "api_server", "connection_type", "bearer_token", "kubeconfig_data",
+               "skip_tls_verify", "watch_all_namespaces", "namespace_filter", "is_active"]
+    kwargs = {k: v for k, v in body.items() if k in allowed}
+    result = update_cluster(cluster_id, user["tenant_id"], **kwargs)
+    if not result:
+        raise HTTPException(404, "Cluster not found")
+    return result
+
+
+@app.delete("/api/clusters/{cluster_id}")
+def api_delete_cluster(cluster_id: str, request: Request):
+    user = _get_current_user(request)
+    ok = delete_cluster(cluster_id, user["tenant_id"])
+    if not ok:
+        raise HTTPException(404, "Cluster not found")
+    return {"status": "deleted"}
+
+
+@app.post("/api/clusters/{cluster_id}/test")
+async def api_test_cluster(cluster_id: str, request: Request):
+    """Test connectivity of a specific cluster."""
+    user = _get_current_user(request)
+    return await _do_test_cluster(cluster_id, user["tenant_id"])
+
+
+@app.post("/api/clusters/test-reachability")
+async def api_test_reachability(request: Request):
+    """Test if an API server IP:port is reachable (no token needed)."""
+    _get_current_user(request)
+    body = await request.json()
+    api_server = body.get("api_server", "").strip()
+    if not api_server:
+        raise HTTPException(400, "api_server is required")
+    import urllib.request, ssl
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        url = f"{api_server}/version"
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+            data = json.loads(resp.read().decode())
+            return {
+                "status": "reachable", "server": api_server,
+                "k8s_version": data.get("gitVersion", ""),
+                "platform": data.get("platform", ""),
+            }
+    except Exception as e:
+        return {"status": "unreachable", "server": api_server, "detail": str(e)}
+
+
+async def _do_test_cluster(cluster_id: str, tenant_id: str) -> dict:
+    """Test connectivity of a specific cluster by its ID."""
+    cfg = get_cluster(cluster_id, tenant_id)
+    if not cfg:
+        return {"status": "error", "detail": "Cluster not found"}
+    try:
+        from kubernetes import client as k8s_client, config as k8s_config_mod
+        conn_type = cfg.get("connection_type", "token")
+
+        if conn_type == "kubeconfig" and cfg.get("kubeconfig_data"):
+            import tempfile, os
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".yaml", mode="w")
+            tmp.write(cfg["kubeconfig_data"])
+            tmp.close()
+            try:
+                k8s_config_mod.load_kube_config(config_file=tmp.name)
+                v1 = k8s_client.CoreV1Api()
+            finally:
+                os.unlink(tmp.name)
+        else:
+            configuration = k8s_client.Configuration()
+            configuration.host = cfg["api_server"]
+            configuration.api_key = {"authorization": f"Bearer {cfg['bearer_token']}"}
+            if cfg.get("skip_tls_verify", True):
+                configuration.verify_ssl = False
+                import urllib3
+                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            api_client = k8s_client.ApiClient(configuration)
+            v1 = k8s_client.CoreV1Api(api_client)
+
+        ns_list = v1.list_namespace(_request_timeout=10)
+        namespaces = [ns.metadata.name for ns in ns_list.items]
+        return {"status": "connected", "namespaces": namespaces, "server": cfg.get("api_server", "kubeconfig")}
+    except Exception as e:
+        return {"status": "error", "detail": str(e), "server": cfg.get("api_server", "")}
+
+
+@app.get("/api/dashboard", response_model=DashboardResponse)
+def get_dashboard():
+    """Main dashboard endpoint: cluster health + incidents + AI summary."""
+    if not _latest_snapshot or not _latest_analysis:
+        raise HTTPException(status_code=503, detail="Pipeline not yet initialized")
+
+    ctx = _latest_context
+    analysis = _latest_analysis
+
+    health = ClusterHealthResponse(
+        health=analysis.overall_health,
+        total_nodes=ctx.total_nodes,
+        healthy_nodes=ctx.healthy_nodes,
+        total_pods=ctx.total_pods,
+        running_pods=ctx.running_pods,
+        failing_pods=len(ctx.failing_pods),
+        open_incidents=len([i for i in analysis.incidents if i.status.value == "open"]),
+        last_updated=ctx.timestamp,
+    )
+
+    return DashboardResponse(
+        cluster_health=health,
+        recent_incidents=analysis.incidents[:10],
+        ai_summary=analysis.summary,
+        recommendations=analysis.recommendations,
+        nodes=_latest_snapshot.nodes,
+        warning_events=[e for e in _latest_snapshot.events if e.event_type == "Warning"],
+        last_analysis=analysis.timestamp,
+    )
+
+
+@app.get("/api/cluster/snapshot")
+def get_cluster_snapshot():
+    """Raw cluster snapshot data."""
+    if not _latest_snapshot:
+        raise HTTPException(status_code=503, detail="No snapshot available")
+    return _latest_snapshot.model_dump()
+
+
+@app.get("/api/cluster/context")
+def get_cluster_context():
+    """Structured context sent to AI."""
+    if not _latest_context:
+        raise HTTPException(status_code=503, detail="No context available")
+    return _latest_context.model_dump()
+
+
+@app.get("/api/incidents", response_model=IncidentResponse)
+def list_incidents(
+    status: Optional[str] = Query(None, description="Filter by status: open, acknowledged, resolved"),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """List incidents from the database."""
+    incidents = get_incidents(status=status, limit=limit)
+    return IncidentResponse(incidents=incidents, total=len(incidents))
+
+
+@app.post("/api/incidents/{incident_id}/acknowledge")
+def acknowledge_incident(incident_id: str):
+    update_incident_status(incident_id, "acknowledged")
+    return {"status": "acknowledged", "incident_id": incident_id}
+
+
+@app.post("/api/incidents/{incident_id}/resolve")
+def resolve_incident(incident_id: str):
+    update_incident_status(incident_id, "resolved")
+    return {"status": "resolved", "incident_id": incident_id}
+
+
+@app.get("/api/incidents/export")
+def export_incidents(
+    status: Optional[str] = Query(None),
+    namespace: Optional[str] = Query(None),
+    limit: int = Query(200, ge=1, le=1000),
+):
+    """Export incidents as JSON (for download or REST consumption)."""
+    all_incidents = get_incidents(status=status, limit=limit)
+    if namespace:
+        all_incidents = [i for i in all_incidents if i.get("namespace") == namespace]
+    # Also include live incidents from latest analysis
+    live_incidents = []
+    if _latest_analysis:
+        for inc in _latest_analysis.incidents:
+            d = inc.model_dump()
+            d["severity"] = d["severity"].value if hasattr(d["severity"], "value") else d["severity"]
+            d["status"] = d["status"].value if hasattr(d["status"], "value") else d["status"]
+            if namespace and d.get("namespace") != namespace:
+                continue
+            live_incidents.append(d)
+    export_data = {
+        "export_timestamp": datetime.utcnow().isoformat(),
+        "cluster_health": _latest_analysis.overall_health if _latest_analysis else "unknown",
+        "filters": {"status": status, "namespace": namespace},
+        "live_incidents": live_incidents,
+        "stored_incidents": all_incidents,
+        "total_live": len(live_incidents),
+        "total_stored": len(all_incidents),
+    }
+    return JSONResponse(
+        content=export_data,
+        headers={"Content-Disposition": "attachment; filename=cluster_insight_incidents.json"},
+    )
+
+
+@app.get("/api/analysis/latest")
+def get_latest_analysis_endpoint():
+    """Get the latest AI analysis from the database."""
+    analysis = get_latest_analysis()
+    if not analysis:
+        raise HTTPException(status_code=404, detail="No analysis available")
+    return analysis
+
+
+@app.post("/api/analysis/trigger")
+async def trigger_analysis():
+    """Manually trigger a new analysis cycle."""
+    await _run_pipeline()
+    if _latest_analysis:
+        return {
+            "status": "completed",
+            "overall_health": _latest_analysis.overall_health,
+            "incidents_found": len(_latest_analysis.incidents),
+            "timestamp": _latest_analysis.timestamp.isoformat(),
+        }
+    raise HTTPException(status_code=500, detail="Analysis failed")
+
+
+@app.get("/api/pods")
+def list_pods():
+    if not _latest_snapshot:
+        raise HTTPException(status_code=503, detail="No data")
+    return [p.model_dump() for p in _latest_snapshot.pods]
+
+
+@app.get("/api/nodes")
+def list_nodes():
+    if not _latest_snapshot:
+        raise HTTPException(status_code=503, detail="No data")
+    return [n.model_dump() for n in _latest_snapshot.nodes]
+
+
+@app.get("/api/deployments")
+def list_deployments():
+    if not _latest_snapshot:
+        raise HTTPException(status_code=503, detail="No data")
+    return [d.model_dump() for d in _latest_snapshot.deployments]
+
+
+@app.get("/api/events")
+def list_events():
+    if not _latest_snapshot:
+        raise HTTPException(status_code=503, detail="No data")
+    return [e.model_dump() for e in _latest_snapshot.events]
+
+
+@app.get("/api/pvcs")
+def list_pvcs():
+    if not _latest_snapshot:
+        raise HTTPException(status_code=503, detail="No data")
+    return [p.model_dump() for p in _latest_snapshot.pvcs]
+
+
+# ---------- Namespace Monitoring & Diagnostics ----------
+
+def _get_namespaces_from_snapshot(snapshot: ClusterSnapshot) -> list:
+    ns_set = set()
+    for p in snapshot.pods:
+        ns_set.add(p.namespace)
+    for d in snapshot.deployments:
+        ns_set.add(d.namespace)
+    for pvc in snapshot.pvcs:
+        ns_set.add(pvc.namespace)
+    for e in snapshot.events:
+        if e.namespace:
+            ns_set.add(e.namespace)
+    return sorted(ns_set)
+
+
+def _filter_snapshot_by_namespace(snapshot: ClusterSnapshot, namespace: str) -> ClusterSnapshot:
+    return ClusterSnapshot(
+        timestamp=snapshot.timestamp,
+        pods=[p for p in snapshot.pods if p.namespace == namespace],
+        nodes=snapshot.nodes,
+        deployments=[d for d in snapshot.deployments if d.namespace == namespace],
+        pvcs=[p for p in snapshot.pvcs if p.namespace == namespace],
+        events=[e for e in snapshot.events if e.namespace == namespace],
+    )
+
+
+@app.get("/api/namespaces")
+def get_namespaces():
+    """List all namespaces detected in the current cluster snapshot."""
+    if not _latest_snapshot:
+        raise HTTPException(status_code=503, detail="No data")
+    return {"namespaces": _get_namespaces_from_snapshot(_latest_snapshot)}
+
+
+@app.get("/api/namespaces/{namespace}/dashboard")
+def namespace_dashboard(namespace: str):
+    """Get a namespace-scoped view of resources and health."""
+    if not _latest_snapshot:
+        raise HTTPException(status_code=503, detail="No data")
+
+    ns_snapshot = _filter_snapshot_by_namespace(_latest_snapshot, namespace)
+    ns_incidents = []
+    if _latest_analysis:
+        ns_incidents = [i for i in _latest_analysis.incidents if i.namespace == namespace]
+
+    return {
+        "namespace": namespace,
+        "stats": {
+            "total_pods": len(ns_snapshot.pods),
+            "running_pods": sum(1 for p in ns_snapshot.pods if p.status == "Running"),
+            "failing_pods": sum(1 for p in ns_snapshot.pods if p.status not in ("Running", "Succeeded")),
+            "total_deployments": len(ns_snapshot.deployments),
+            "degraded_deployments": sum(1 for d in ns_snapshot.deployments if d.unavailable_replicas > 0),
+            "total_pvcs": len(ns_snapshot.pvcs),
+            "pending_pvcs": sum(1 for p in ns_snapshot.pvcs if p.status == "Pending"),
+            "warning_events": len([e for e in ns_snapshot.events if e.event_type == "Warning"]),
+            "open_incidents": len([i for i in ns_incidents if i.status.value == "open"]),
+        },
+        "pods": [p.model_dump() for p in ns_snapshot.pods],
+        "deployments": [d.model_dump() for d in ns_snapshot.deployments],
+        "pvcs": [p.model_dump() for p in ns_snapshot.pvcs],
+        "events": [e.model_dump() for e in ns_snapshot.events if e.event_type == "Warning"],
+        "incidents": [i.model_dump() for i in ns_incidents],
+    }
+
+
+@app.post("/api/namespaces/{namespace}/diagnose")
+async def run_namespace_diagnostic(namespace: str):
+    """Run an on-demand diagnostic for a specific namespace.
+    Collects resource health, performs RCA, and returns recommended fixes."""
+    if not _latest_snapshot:
+        raise HTTPException(status_code=503, detail="No snapshot available")
+
+    ns_snapshot = _filter_snapshot_by_namespace(_latest_snapshot, namespace)
+    pod_logs = _log_agg.collect_failing_pod_logs(ns_snapshot)
+    context = build_structured_context(ns_snapshot, pod_logs)
+
+    analysis = _llm_engine.analyze(context)
+
+    # Build structured remedies from incidents
+    remedies = []
+    for inc in analysis.incidents:
+        remedies.append({
+            "resource_kind": inc.resource_kind,
+            "resource_name": inc.resource_name,
+            "namespace": inc.namespace,
+            "severity": inc.severity.value,
+            "title": inc.title,
+            "root_cause": inc.ai_root_cause,
+            "recommended_fix": inc.ai_recommendation,
+            "description": inc.description,
+            "status": "proposed",
+        })
+
+    resource_snapshot = {
+        "total_pods": len(ns_snapshot.pods),
+        "running_pods": sum(1 for p in ns_snapshot.pods if p.status == "Running"),
+        "failing_pods": sum(1 for p in ns_snapshot.pods if p.status not in ("Running", "Succeeded")),
+        "total_deployments": len(ns_snapshot.deployments),
+        "degraded_deployments": sum(1 for d in ns_snapshot.deployments if d.unavailable_replicas > 0),
+        "total_pvcs": len(ns_snapshot.pvcs),
+        "pending_pvcs": sum(1 for p in ns_snapshot.pvcs if p.status == "Pending"),
+        "warning_events": len([e for e in ns_snapshot.events if e.event_type == "Warning"]),
+        "pods": [p.model_dump() for p in ns_snapshot.pods],
+        "deployments": [d.model_dump() for d in ns_snapshot.deployments],
+        "pvcs": [p.model_dump() for p in ns_snapshot.pvcs],
+    }
+
+    incidents_data = [inc.model_dump() for inc in analysis.incidents]
+    report = save_diagnostic_report(
+        namespace=namespace,
+        triggered_by="dashboard",
+        overall_health=analysis.overall_health,
+        summary=analysis.summary,
+        incidents=incidents_data,
+        remedies=remedies,
+        recommendations=analysis.recommendations,
+        resource_snapshot=resource_snapshot,
+    )
+
+    return report
+
+
+@app.get("/api/namespaces/{namespace}/diagnostics")
+def list_ns_diagnostics(namespace: str, limit: int = Query(20, ge=1, le=100)):
+    """List past diagnostic reports for a namespace."""
+    return list_diagnostic_reports(namespace=namespace, limit=limit)
+
+
+@app.get("/api/diagnostics/{report_id}")
+def get_single_diagnostic(report_id: str):
+    """Retrieve a specific diagnostic report by ID."""
+    report = get_diagnostic_report(report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return report
+
+
+# ---------- Remedies API (for external AI agents) ----------
+
+@app.get("/api/remedies")
+def get_remedies_endpoint(
+    namespace: Optional[str] = Query(None),
+    limit: int = Query(20, ge=1, le=100),
+):
+    """Public endpoint exposing recommended remedies from diagnostics.
+    Designed for consumption by other AI agents or automation tools.
+
+    Returns structured remedy objects with:
+    - resource_kind, resource_name, namespace
+    - severity, title
+    - root_cause (RCA)
+    - recommended_fix (actionable steps)
+    - status (proposed / applied / rejected)
+    """
+    results = get_latest_remedies(namespace=namespace, limit=limit)
+    return {
+        "remedies": results,
+        "total": sum(len(r["remedies"]) for r in results),
+        "schema_version": "1.0",
+        "description": "ClusterInsight namespace diagnostic remedies for AI agent consumption",
+    }
+
+
+@app.get("/api/remedies/{report_id}")
+def get_remedies_for_report(report_id: str):
+    """Get remedies from a specific diagnostic report.
+    Designed for consumption by other AI agents."""
+    report = get_diagnostic_report(report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return {
+        "report_id": report["id"],
+        "namespace": report["namespace"],
+        "overall_health": report["overall_health"],
+        "created_at": report["created_at"],
+        "remedies": report["remedies"],
+        "recommendations": report["recommendations"],
+        "schema_version": "1.0",
+    }
+
+
+# ---------- Serve Frontend ----------
+
+import os
+
+FRONTEND_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "frontend", "dist")
+
+if os.path.isdir(FRONTEND_DIR):
+    app.mount("/assets", StaticFiles(directory=os.path.join(FRONTEND_DIR, "assets")), name="assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_frontend(full_path: str):
+        file_path = os.path.join(FRONTEND_DIR, full_path)
+        if os.path.isfile(file_path):
+            return FileResponse(file_path)
+        return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))

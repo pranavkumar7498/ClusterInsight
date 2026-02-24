@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: cluster-insight
+  namespace: monitoring
+  labels:
+    app: cluster-insight
+spec:
+  type: NodePort
+  selector:
+    app: cluster-insight
+  ports:
+    - name: http-api
+      port: 8000
+      targetPort: 8000
+      nodePort: 30800
+    - name: http-ui
+      port: 80
+      targetPort: 80
+      nodePort: 30801

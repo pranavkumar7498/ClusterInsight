@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cluster-insight-config
+  namespace: monitoring
+data:
+  DEMO_MODE: "false"
+  K8S_IN_CLUSTER: "true"
+  WATCH_ALL_NAMESPACES: "true"
+  COLLECTOR_INTERVAL: "30"
+  LOG_AGGREGATOR_INTERVAL: "60"
+  ANALYSIS_INTERVAL: "120"
+  LLM_MODEL: "gpt-4"
+  LLM_TEMPERATURE: "0.3"
+  ALERT_SEVERITY_THRESHOLD: "warning"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cluster-insight-secrets
+  namespace: monitoring
+type: Opaque
+stringData:
+  OPENAI_API_KEY: ""         # Set your OpenAI API key here
+  SLACK_WEBHOOK_URL: ""      # Optional: Slack webhook URL
+  WEBHOOK_URL: ""            # Optional: Generic webhook URL
