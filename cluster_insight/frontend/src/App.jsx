@@ -480,8 +480,25 @@ function ClusterMonitorPage({ currentUser, onLogout }) {
   const handleExport = async () => {
     setExporting(true)
     try {
-      const d = await api.exportIncidents()
-      const blob = new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' })
+      const [incidents, remedies, dashData] = await Promise.all([
+        api.exportIncidents({ cluster_id: cluster.id }),
+        api.getRemedies(cluster.id).catch(() => ({ remedies: [] })),
+        api.dashboard(cluster.id).catch(() => null),
+      ])
+      const exportPayload = {
+        export_timestamp: new Date().toISOString(),
+        cluster_name: clusterName,
+        cluster_id: cluster.id,
+        cluster_health: dashData?.cluster_health || incidents?.cluster_health || 'unknown',
+        ai_summary: dashData?.ai_summary || '',
+        recommendations: dashData?.recommendations || incidents?.recommendations || [],
+        nodes: dashData?.nodes || [],
+        incidents: incidents?.live_incidents || [],
+        stored_incidents: incidents?.stored_incidents || [],
+        remedies: remedies?.remedies || [],
+        warning_events: dashData?.warning_events || [],
+      }
+      const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: 'application/json' })
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
@@ -657,7 +674,7 @@ function ClusterMonitorPage({ currentUser, onLogout }) {
       <NLQueryChat clusterId={cluster.id} />
 
       <footer className="border-t border-gray-800 mt-12 py-6 text-center text-xs text-gray-600">
-        ClusterInsight v2.0 — AI-Powered Kubernetes Cluster Monitoring & Diagnostics
+        ClusterInsight — AI-Powered Kubernetes Cluster Monitoring & Diagnostics
       </footer>
     </div>
   )

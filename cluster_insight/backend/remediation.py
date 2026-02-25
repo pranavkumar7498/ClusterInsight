@@ -76,7 +76,30 @@ class RemediationEngine:
         self._initialized = True
 
     def suggest_actions(self, incident: dict) -> list:
-        """Given an incident dict, suggest possible remediation actions."""
+        """Given an incident dict, suggest possible remediation actions.
+        Prefers LLM-suggested actions when available, falls back to rule-based."""
+        # Check for LLM-suggested actions first
+        llm_actions = incident.get("ai_suggested_actions", [])
+        if llm_actions:
+            logger.info(f"Using {len(llm_actions)} LLM-suggested actions for {incident.get('resource_name', '?')}")
+            # Merge: LLM actions first, then add any rule-based actions not already covered
+            rule_actions = self._rule_based_actions(incident)
+            llm_action_types = {a["action"] for a in llm_actions}
+            for ra in rule_actions:
+                if ra["action"] not in llm_action_types:
+                    ra["source"] = "rule"
+                    llm_actions.append(ra)
+            return llm_actions
+
+        # Fall back to pure rule-based
+        logger.debug(f"No LLM actions for {incident.get('resource_name', '?')}, using rule-based")
+        actions = self._rule_based_actions(incident)
+        for a in actions:
+            a["source"] = "rule"
+        return actions
+
+    def _rule_based_actions(self, incident: dict) -> list:
+        """Generate remediation actions using rule-based pattern matching."""
         actions = []
         kind = incident.get("resource_kind", "")
         name = incident.get("resource_name", "")

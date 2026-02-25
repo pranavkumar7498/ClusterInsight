@@ -26,6 +26,18 @@ except ImportError:
     logger.warning("openai package not available; using built-in analysis fallback")
 
 
+# Supported remediation action types for the LLM to suggest
+SUPPORTED_ACTIONS = {
+    "restart_pod": {"description": "Delete pod to let controller recreate it", "params": ["name", "namespace"]},
+    "delete_pod": {"description": "Force-delete a stuck/pending pod", "params": ["name", "namespace"]},
+    "restart_deployment": {"description": "Trigger rolling restart of a deployment", "params": ["name", "namespace"]},
+    "scale_deployment": {"description": "Scale deployment to target replicas", "params": ["name", "namespace", "replicas"]},
+    "delete_pvc": {"description": "Delete a stuck PVC so it can be recreated", "params": ["name", "namespace"]},
+    "cordon_node": {"description": "Cordon a node to prevent new pod scheduling", "params": ["name"]},
+    "uncordon_node": {"description": "Uncordon a node to allow scheduling", "params": ["name"]},
+    "drain_node": {"description": "Drain a node (evict all pods)", "params": ["name"]},
+}
+
 SYSTEM_PROMPT = """You are ClusterInsight, an expert Kubernetes cluster diagnostics AI.
 You analyze structured cluster telemetry data and provide:
 
@@ -36,6 +48,21 @@ You analyze structured cluster telemetry data and provide:
    - Plain-English explanation of what is happening
    - Root cause analysis
    - Specific remediation steps
+   - Suggested executable actions from the supported action list
+
+Supported remediation actions you can suggest:
+  - restart_pod: Delete pod to let its controller recreate it (params: name, namespace)
+  - delete_pod: Force-delete a stuck/pending pod (params: name, namespace)
+  - restart_deployment: Trigger a rolling restart of a deployment (params: name, namespace)
+  - scale_deployment: Scale a deployment to target replicas (params: name, namespace, replicas)
+  - delete_pvc: Delete a stuck PVC so it can be recreated (params: name, namespace)
+  - cordon_node: Cordon a node to prevent new pod scheduling (params: name)
+  - uncordon_node: Uncordon a node to allow scheduling (params: name)
+  - drain_node: Drain a node and evict all pods (params: name)
+
+For each incident, suggest 1-3 appropriate actions from the above list. Include the action type,
+a human-readable label, a brief reason why this action helps, the risk level (low/medium/high),
+and the exact params needed.
 
 Respond in valid JSON with this schema:
 {
@@ -50,14 +77,23 @@ Respond in valid JSON with this schema:
       "namespace": "namespace",
       "description": "What is happening in plain English",
       "root_cause": "Root cause analysis",
-      "recommendation": "Specific steps to fix this"
+      "recommendation": "Specific steps to fix this",
+      "suggested_actions": [
+        {
+          "action": "restart_pod",
+          "label": "Restart Pod pod-name",
+          "reason": "Why this action will help",
+          "risk": "low|medium|high",
+          "params": {"name": "pod-name", "namespace": "default"}
+        }
+      ]
     }
   ],
   "recommendations": ["Top-level recommendation 1", "Recommendation 2"]
 }
 
 Be specific, actionable, and avoid jargon where possible. Reference actual resource names.
-If the cluster is healthy, still provide a brief positive summary."""
+If the cluster is healthy, still provide a brief positive summary with an empty incidents list."""
 
 
 def _build_analysis_prompt(context: StructuredContext) -> str:
@@ -89,6 +125,38 @@ def _build_analysis_prompt(context: StructuredContext) -> str:
     return f"Analyze this Kubernetes cluster telemetry:\n\n```json\n{json.dumps(ctx, indent=2, default=str)}\n```"
 
 
+def _validate_llm_actions(raw_actions: list) -> list:
+    """Validate and sanitize LLM-suggested actions against supported action types.
+    Only allows actions that map to real executable K8s operations."""
+    validated = []
+    if not isinstance(raw_actions, list):
+        return validated
+    for act in raw_actions:
+        if not isinstance(act, dict):
+            continue
+        action_type = act.get("action", "")
+        if action_type not in SUPPORTED_ACTIONS:
+            logger.debug(f"LLM suggested unsupported action '{action_type}', skipping")
+            continue
+        params = act.get("params", {})
+        if not isinstance(params, dict):
+            continue
+        # Ensure required params are present
+        required = SUPPORTED_ACTIONS[action_type]["params"]
+        if not all(params.get(p) for p in required if p != "replicas"):
+            logger.debug(f"LLM action '{action_type}' missing required params {required}, skipping")
+            continue
+        validated.append({
+            "action": action_type,
+            "label": act.get("label", f"{action_type} {params.get('name', '')}"),
+            "description": act.get("reason", SUPPORTED_ACTIONS[action_type]["description"]),
+            "risk": act.get("risk", "medium"),
+            "params": params,
+            "source": "llm",
+        })
+    return validated
+
+
 def _parse_llm_response(raw_response: str, context: StructuredContext) -> AIAnalysis:
     """Parse the LLM JSON response into an AIAnalysis object."""
     try:
@@ -116,6 +184,9 @@ def _parse_llm_response(raw_response: str, context: StructuredContext) -> AIAnal
         severity = Severity.CRITICAL if severity_str == "critical" else (
             Severity.WARNING if severity_str == "warning" else Severity.INFO
         )
+        # Parse and validate LLM-suggested actions
+        suggested_actions = _validate_llm_actions(inc_data.get("suggested_actions", []))
+
         incident = Incident(
             id=str(uuid.uuid4()),
             title=inc_data.get("title", "Unknown Issue"),
@@ -128,6 +199,7 @@ def _parse_llm_response(raw_response: str, context: StructuredContext) -> AIAnal
             ai_summary=inc_data.get("description", ""),
             ai_root_cause=inc_data.get("root_cause", ""),
             ai_recommendation=inc_data.get("recommendation", ""),
+            ai_suggested_actions=suggested_actions,
             detected_at=datetime.utcnow(),
         )
         incidents.append(incident)
@@ -154,7 +226,10 @@ class LLMEngine:
             raise RuntimeError("openai package not installed")
         if not settings.OPENAI_API_KEY:
             raise RuntimeError("OPENAI_API_KEY not set")
-        self._client = OpenAI(api_key=settings.OPENAI_API_KEY)
+        kwargs = {"api_key": settings.OPENAI_API_KEY}
+        if settings.OPENAI_BASE_URL:
+            kwargs["base_url"] = settings.OPENAI_BASE_URL
+        self._client = OpenAI(**kwargs)
 
     def analyze(self, context: StructuredContext) -> AIAnalysis:
         self._init_client()

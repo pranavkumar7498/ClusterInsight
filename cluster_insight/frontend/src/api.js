@@ -73,6 +73,10 @@ export const api = {
       method: 'POST', body: JSON.stringify({ question })
     }),
 
+  // Remedies
+  getRemedies: (clusterId) =>
+    request(`/remedies${clusterId ? '?cluster_id=' + clusterId : ''}`),
+
   // Incident Timeline
   getTimeline: (clusterId) =>
     request(`/timeline${clusterId ? '?cluster_id=' + clusterId : ''}`),

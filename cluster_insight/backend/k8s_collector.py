@@ -312,7 +312,7 @@ class K8sDataCollector:
                     reason=e.reason or "",
                     message=e.message or "",
                     event_type=e.type or "",
-                    source=e.source.component if e.source else "",
+                    source=(e.source.component or "") if e.source else "",
                     first_seen=e.first_timestamp,
                     last_seen=e.last_timestamp,
                     count=e.count or 1,

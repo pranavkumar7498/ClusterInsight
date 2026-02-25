@@ -1,167 +1,202 @@
 # ClusterInsight — AI-Powered Kubernetes Cluster Monitoring & Diagnostics
 
-ClusterInsight is an intelligent system that continuously monitors Kubernetes clusters, detects issues (CrashLoops, OOMKills, node failures, PVC issues, degraded deployments), and explains them in **plain English** using AI/LLM analysis.
+ClusterInsight is a multi-tenant, multi-cluster Kubernetes monitoring platform that continuously watches your clusters, detects issues (CrashLoops, OOMKills, node failures, PVC issues, degraded deployments), performs **automated root cause analysis**, and provides **one-click remediation** — all through a modern web dashboard.
+
+## Key Features
+
+- **Multi-Cluster, Multi-Tenant** — Register your organization, add multiple K8s clusters via API server + bearer token, and monitor them all from a single dashboard
+- **Real-Time Monitoring** — Continuous collection of pods, nodes, deployments, PVCs, and events across all clusters (configurable interval)
+- **AI-Powered Root Cause Analysis** — Built-in rule engine correlates events, logs, and container states to produce specific RCA. Optionally uses an LLM (HuggingFace, OpenAI, etc.) for deeper analysis
+- **One-Click Auto-Remediation** — Quick Actions on every incident: restart pods, rolling restart deployments, scale replicas, delete stuck PVCs — with confirmation prompts and risk labels
+- **Namespace-Level Diagnostics** — Deep-dive into any namespace: run a diagnostic to get per-resource RCA, remedies, and Quick Actions
+- **AI Chat (Natural Language Queries)** — Ask questions like "why is my pod failing?" or "show crashlooping pods" and get answers grounded in live cluster data
+- **Incident Timeline** — Correlated event cascade visualization showing how failures propagate
+- **JSON Export** — Export all incidents, RCA, remedies, and cluster health as JSON from the UI or via API
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                     ClusterInsight                          │
-│                                                             │
-│  ┌──────────────┐   ┌──────────────┐   ┌────────────────┐  │
-│  │ M1: K8s Data │──▶│ M2: Log &    │──▶│ M3: AI/LLM    │  │
-│  │   Collector  │   │   Metric     │   │   Integration  │  │
-│  │              │   │   Aggregator │   │                │  │
-│  │ - Pods       │   │ - Pod Logs   │   │ - GPT-4 /     │  │
-│  │ - Nodes      │   │ - Error      │   │   Built-in    │  │
-│  │ - Events     │   │   Extraction │   │ - Root Cause  │  │
-│  │ - PVCs       │   │ - Structured │   │ - Remediation │  │
-│  │ - Deploys    │   │   Context    │   │   Steps       │  │
-│  └──────────────┘   └──────────────┘   └───────┬────────┘  │
-│                                                 │           │
-│  ┌──────────────────────────────────────────────▼────────┐  │
-│  │              M4: API + Dashboard (FastAPI + React)     │  │
-│  │  - Cluster health overview     - Node status          │  │
-│  │  - AI-generated summaries      - Warning events       │  │
-│  │  - Incident list with details  - Recommendations      │  │
-│  └──────────────────────────────────────────────┬────────┘  │
-│                                                 │           │
-│  ┌──────────────────────────────────────────────▼────────┐  │
-│  │          M5: Alerting + Integration                   │  │
-│  │  - Webhook alerts    - Slack notifications            │  │
-│  │  - Severity filtering - Alert deduplication           │  │
-│  └───────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│                       ClusterInsight                         │
+│                                                              │
+│  ┌──────────────┐  ┌──────────────┐  ┌─────────────────┐    │
+│  │  K8s Data    │─▶│  Log & Event │─▶│  AI / LLM       │    │
+│  │  Collector   │  │  Aggregator  │  │  Analysis Engine │    │
+│  │              │  │              │  │                  │    │
+│  │ Pods, Nodes  │  │ Error Logs   │  │ Rule-based RCA   │    │
+│  │ Events, PVCs │  │ Structured   │  │ + optional LLM   │    │
+│  │ Deployments  │  │ Context      │  │ (HuggingFace /   │    │
+│  │              │  │              │  │  OpenAI / any)    │    │
+│  └──────────────┘  └──────────────┘  └────────┬──────────┘   │
+│                                                │              │
+│  ┌─────────────────────────────────────────────▼───────────┐  │
+│  │           FastAPI Backend + React Dashboard              │  │
+│  │  Dashboard  │ Incidents  │ Diagnostics │ AI Chat         │  │
+│  │  Remediation│ Timeline   │ Export      │ Cluster Settings│  │
+│  └─────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────┘
 ```
-
-## Features
-
-- **Real-time K8s Monitoring**: Watches pods, nodes, deployments, PVCs, and events
-- **Log Collection**: Extracts error logs from failing/crashing containers
-- **AI-Powered Diagnostics**: Generates plain-English root cause analysis and remediation steps
-- **Built-in Analysis Engine**: Works without an LLM API key (rule-based fallback)
-- **Modern Dashboard**: React + TailwindCSS UI with cluster health visualization
-- **Alerting**: Webhook and Slack notifications for critical incidents
-- **Demo Mode**: Runs with simulated cluster data — no real K8s cluster needed
 
 ## Quick Start
 
-### Option 1: Demo Mode (No K8s Required)
+### Prerequisites
+
+- **Python 3.10+**
+- **Node.js 18+** and npm
+- Access to one or more Kubernetes clusters (API server URL + bearer token)
+
+### 1. Install Dependencies
 
 ```bash
-# 1. Install Python dependencies
 cd cluster_insight
+
+# Backend
 pip install -r requirements.txt
 
-# 2. Start the backend (demo mode is enabled by default)
-uvicorn backend.main:app --host 0.0.0.0 --port 8000
-
-# 3. In another terminal, install & start the frontend
+# Frontend
 cd frontend
 npm install
-npm run dev
+cd ..
 ```
 
-Open http://localhost:5173 to see the dashboard.
-
-### Option 2: Docker Compose
+### 2. Configure Environment
 
 ```bash
+# Edit .env with your settings
+vi .env
+```
+
+Key settings in `.env`:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DEMO_MODE` | `false` | Set `true` to run with simulated data (no real K8s needed) |
+| `OPENAI_API_KEY` | *(empty)* | HuggingFace or OpenAI API key (optional — built-in analysis works without it) |
+| `OPENAI_BASE_URL` | *(empty)* | LLM provider base URL (e.g. `https://router.huggingface.co/v1/` for HuggingFace) |
+| `LLM_MODEL` | `gpt-4` | Model name (e.g. `meta-llama/Llama-3.3-70B-Instruct` for HuggingFace) |
+| `COLLECTOR_INTERVAL` | `30` | Seconds between data collection cycles |
+| `WEBHOOK_URL` | *(empty)* | Webhook URL for alerts |
+| `SLACK_WEBHOOK_URL` | *(empty)* | Slack incoming webhook URL |
+
+### 3. Start the Services
+
+```bash
+# Terminal 1 — Backend
 cd cluster_insight
-cp .env.example .env
-# Edit .env if you want to set OPENAI_API_KEY for LLM-powered analysis
+uvicorn backend.main:app --host 0.0.0.0 --port 8000
 
-docker-compose up --build
+# Terminal 2 — Frontend
+cd cluster_insight/frontend
+npx vite --host 0.0.0.0
 ```
 
-- **Dashboard**: http://localhost:3000
-- **API**: http://localhost:8000/api/dashboard
+### 4. Open the Dashboard
 
-### Option 3: Deploy to Kubernetes
+Open **http://localhost:5173** in your browser.
 
+### 5. First-Time Setup
+
+1. **Register** your organization (org name, slug, admin email, password)
+2. **Add a cluster** — go to Cluster Settings, enter your K8s API server URL and bearer token
+3. The pipeline starts automatically — within 30 seconds you'll see live cluster data on the dashboard
+
+## How to Use
+
+### Dashboard
+- Select a cluster from the dropdown to view health, incidents, nodes, and events
+- Expand any incident card to see **RCA**, **AI Summary**, and **Quick Actions**
+- Click Quick Actions (Restart Pod, Rolling Restart, Scale, etc.) with confirmation prompts
+- Use the **Export** button to download all data as JSON
+
+### Namespace Diagnostics
+- Click **Diagnostics** from the dashboard header
+- Select a namespace and click **Run Diagnostic**
+- View per-resource RCA, remedies, and Quick Actions for each issue
+
+### AI Chat
+- Click the chat icon (bottom-right corner)
+- Ask questions like:
+  - *"Why is wrong-deployment-pod failing?"*
+  - *"Show crashlooping pods"*
+  - *"What are the pending PVCs?"*
+  - *"Give me cluster health summary"*
+- Keyword queries return structured results instantly; complex questions are sent to the LLM (if configured)
+
+### Export Data (CLI)
 ```bash
-# Apply RBAC, ConfigMap, Deployment, Service
-kubectl apply -f k8s/rbac.yaml
-kubectl apply -f k8s/configmap.yaml
-kubectl apply -f k8s/deployment.yaml
-kubectl apply -f k8s/service.yaml
+# Export all incidents with RCA
+curl -s http://localhost:8000/api/incidents/export | python3 -m json.tool
 
-# Access via NodePort
-# API: http://<node-ip>:30800
-# UI:  http://<node-ip>:30801
+# Filter by namespace
+curl -s "http://localhost:8000/api/incidents/export?namespace=powermax" | python3 -m json.tool
+
+# Export remedies
+curl -s http://localhost:8000/api/remedies | python3 -m json.tool
 ```
 
 ## API Endpoints
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
+| POST | `/api/auth/register` | Register a new organization |
+| POST | `/api/auth/login` | Login and get JWT token |
+| GET | `/api/auth/me` | Get current user info |
+| GET | `/api/clusters` | List clusters for your tenant |
+| POST | `/api/clusters` | Add a new cluster |
+| DELETE | `/api/clusters/{id}` | Remove a cluster |
+| GET | `/api/dashboard?cluster_id=` | Full dashboard data |
+| GET | `/api/namespaces?cluster_id=` | List namespaces |
+| GET | `/api/namespaces/{ns}/dashboard?cluster_id=` | Namespace overview |
+| POST | `/api/namespaces/{ns}/diagnose?cluster_id=` | Run namespace diagnostic |
+| GET | `/api/incidents/export` | Export incidents as JSON |
+| GET | `/api/remedies` | Export remedies as JSON |
+| POST | `/api/incidents/{id}/actions?cluster_id=` | Get remediation actions for an incident |
+| POST | `/api/remediate?cluster_id=` | Execute a remediation action |
+| POST | `/api/query?cluster_id=` | Natural language query |
+| GET | `/api/timeline?cluster_id=` | Incident timeline |
 | GET | `/api/health` | Health check |
-| GET | `/api/dashboard` | Full dashboard data (health, incidents, AI summary) |
-| GET | `/api/cluster/snapshot` | Raw K8s resource snapshot |
-| GET | `/api/cluster/context` | Structured context sent to AI |
-| GET | `/api/incidents` | List incidents (filter by `?status=open`) |
-| POST | `/api/incidents/{id}/acknowledge` | Acknowledge an incident |
-| POST | `/api/incidents/{id}/resolve` | Resolve an incident |
-| GET | `/api/analysis/latest` | Latest AI analysis from database |
-| POST | `/api/analysis/trigger` | Manually trigger new analysis cycle |
-| GET | `/api/pods` | List all pods |
-| GET | `/api/nodes` | List all nodes |
-| GET | `/api/deployments` | List all deployments |
-| GET | `/api/events` | List recent events |
-| GET | `/api/pvcs` | List PVCs |
-
-## Demo Chaos Scenarios
-
-Inject real failures into a K8s cluster for demonstration:
-
-```bash
-# Deploy all chaos scenarios
-python -m demo.chaos_scenarios --scenario all
-
-# Individual scenarios
-python -m demo.chaos_scenarios --scenario crashloop
-python -m demo.chaos_scenarios --scenario oom
-python -m demo.chaos_scenarios --scenario pvc
-python -m demo.chaos_scenarios --scenario unschedulable
-
-# Clean up
-python -m demo.chaos_scenarios --scenario cleanup
-```
-
-## Configuration
-
-Copy `.env.example` to `.env` and configure:
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `DEMO_MODE` | `true` | Use simulated data (no real K8s needed) |
-| `OPENAI_API_KEY` | `` | OpenAI API key for LLM analysis (optional) |
-| `LLM_MODEL` | `gpt-4` | LLM model to use |
-| `COLLECTOR_INTERVAL` | `30` | Seconds between data collection cycles |
-| `WEBHOOK_URL` | `` | Generic webhook URL for alerts |
-| `SLACK_WEBHOOK_URL` | `` | Slack incoming webhook URL |
-| `ALERT_SEVERITY_THRESHOLD` | `warning` | Minimum severity to trigger alerts |
 
 ## Tech Stack
 
-- **Backend**: Python, FastAPI, SQLAlchemy
+- **Backend**: Python 3, FastAPI, SQLAlchemy, Pydantic
 - **Frontend**: React 18, TailwindCSS, Lucide Icons, Vite
 - **K8s Integration**: Official Kubernetes Python client
-- **AI/LLM**: OpenAI GPT-4 (with built-in fallback)
+- **AI/LLM**: OpenAI-compatible API (HuggingFace, OpenAI, Ollama, vLLM) + built-in rule engine
 - **Database**: SQLite
-- **Deployment**: Docker, Docker Compose, Kubernetes manifests
-- **Monitoring Integration**: Prometheus-compatible, Grafana-ready
+- **Auth**: JWT-based multi-tenant authentication
 
-## Team Roles
+## Project Structure
 
-| Member | Role | Focus |
-|--------|------|-------|
-| M1 | K8s Data Collector | `backend/k8s_collector.py` |
-| M2 | Log & Metric Aggregator | `backend/log_aggregator.py` |
-| M3 | AI/LLM Integration | `backend/llm_engine.py` |
-| M4 | API + Dashboard | `backend/main.py` + `frontend/` |
-| M5 | Alerting + Demo | `backend/alerting.py` + `demo/` |
+```
+cluster_insight/
+├── backend/
+│   ├── main.py              # FastAPI app, routes, pipeline orchestration
+│   ├── k8s_collector.py     # Kubernetes data collector
+│   ├── log_aggregator.py    # Log & event aggregator, context builder
+│   ├── llm_engine.py        # AI/LLM analysis engine + built-in RCA
+│   ├── nl_query.py          # Natural language query engine
+│   ├── remediation.py       # Auto-remediation engine
+│   ├── alerting.py          # Webhook & Slack alerting
+│   ├── models.py            # Pydantic models
+│   ├── database.py          # SQLAlchemy database layer
+│   └── config.py            # Configuration
+├── frontend/
+│   ├── src/
+│   │   ├── App.jsx          # Main dashboard
+│   │   ├── api.js           # API client
+│   │   ├── pages/
+│   │   │   ├── LoginPage.jsx
+│   │   │   ├── ClusterSettingsPage.jsx
+│   │   │   └── NamespaceDiagnosticPage.jsx
+│   │   └── components/
+│   │       ├── NLQueryChat.jsx
+│   │       └── IncidentTimeline.jsx
+│   ├── package.json
+│   └── vite.config.js
+├── .env                     # Environment configuration
+└── requirements.txt         # Python dependencies
+```
 
 ## License
 
-Part of the Omnia project.
+Apache 2.0

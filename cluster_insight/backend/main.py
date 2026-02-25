@@ -73,6 +73,15 @@ def _get_or_create_log_agg(cluster_cfg: dict):
     return _log_aggs[cid]
 
 
+def _purge_cluster_state(cluster_id: str):
+    """Remove all in-memory cached state for a cluster."""
+    _collectors.pop(cluster_id, None)
+    _log_aggs.pop(cluster_id, None)
+    _snapshots.pop(cluster_id, None)
+    _contexts.pop(cluster_id, None)
+    _analyses.pop(cluster_id, None)
+
+
 def _get_cluster_state(cluster_id: str = None):
     """Get (snapshot, context, analysis) for a cluster. If no cluster_id, use first available."""
     if cluster_id and cluster_id in _snapshots:
@@ -329,6 +338,8 @@ async def api_update_cluster(cluster_id: str, request: Request):
     result = update_cluster(cluster_id, user["tenant_id"], **kwargs)
     if not result:
         raise HTTPException(404, "Cluster not found")
+    # Purge cached state so next pipeline cycle uses updated config
+    _purge_cluster_state(cluster_id)
     return result
 
 
@@ -338,6 +349,7 @@ def api_delete_cluster(cluster_id: str, request: Request):
     ok = delete_cluster(cluster_id, user["tenant_id"])
     if not ok:
         raise HTTPException(404, "Cluster not found")
+    _purge_cluster_state(cluster_id)
     return {"status": "deleted"}
 
 
@@ -496,7 +508,7 @@ def export_incidents(
     live_incidents = []
     if cur_analysis:
         for inc in cur_analysis.incidents:
-            d = inc.model_dump()
+            d = inc.model_dump(mode="json")
             d["severity"] = d["severity"].value if hasattr(d["severity"], "value") else d["severity"]
             d["status"] = d["status"].value if hasattr(d["status"], "value") else d["status"]
             if namespace and d.get("namespace") != namespace:

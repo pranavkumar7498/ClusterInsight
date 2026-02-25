@@ -76,15 +76,15 @@ export default function LoginPage({ onLogin }) {
           <div className="space-y-4 text-blue-100/80 text-sm">
             <div className="flex items-center gap-3">
               <div className="w-8 h-8 bg-white/10 rounded-lg flex items-center justify-center"><Building2 size={16} /></div>
-              Multi-tenant — one org, multiple clusters
+              Multi-cluster monitoring with AI-driven insights
             </div>
             <div className="flex items-center gap-3">
               <div className="w-8 h-8 bg-white/10 rounded-lg flex items-center justify-center"><Activity size={16} /></div>
-              Real-time AI analysis & incident detection
+              Automated root cause analysis & one-click remediation
             </div>
             <div className="flex items-center gap-3">
               <div className="w-8 h-8 bg-white/10 rounded-lg flex items-center justify-center"><ArrowRight size={16} /></div>
-              Namespace-level diagnostics & remediation
+              Natural language queries & incident timeline correlation
             </div>
           </div>
         </div>
@@ -140,7 +140,12 @@ export default function LoginPage({ onLogin }) {
               </div>
               <button type="submit" disabled={loading}
                 className="w-full py-3 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg font-semibold transition-colors flex items-center justify-center gap-2 mt-2">
-                {loading ? 'Signing in...' : <><LogIn size={16} /> Sign In</>}
+                {loading ? (
+                  <>
+                    <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    Authenticating & loading clusters...
+                  </>
+                ) : <><LogIn size={16} /> Sign In</>}
               </button>
               <p className="text-center text-xs text-gray-600 mt-3">
                 Don't have an account? <button type="button" onClick={() => setMode('register')} className="text-blue-400 hover:underline">Register your organization</button>
@@ -189,7 +194,12 @@ export default function LoginPage({ onLogin }) {
               </div>
               <button type="submit" disabled={loading}
                 className="w-full py-3 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white rounded-lg font-semibold transition-colors flex items-center justify-center gap-2 mt-1">
-                {loading ? 'Creating...' : <><Building2 size={16} /> Create Organization</>}
+                {loading ? (
+                  <>
+                    <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    Setting up your organization...
+                  </>
+                ) : <><Building2 size={16} /> Create Organization</>}
               </button>
               <p className="text-center text-xs text-gray-600 mt-2">
                 Already have an account? <button type="button" onClick={() => setMode('login')} className="text-blue-400 hover:underline">Sign in</button>

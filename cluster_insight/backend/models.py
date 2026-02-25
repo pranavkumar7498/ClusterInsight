@@ -148,6 +148,7 @@ class Incident(BaseModel):
     ai_summary: str = ""
     ai_root_cause: str = ""
     ai_recommendation: str = ""
+    ai_suggested_actions: List[Dict[str, Any]] = Field(default_factory=list)
     detected_at: datetime = Field(default_factory=datetime.utcnow)
     resolved_at: Optional[datetime] = None
     raw_context: Dict[str, Any] = Field(default_factory=dict)

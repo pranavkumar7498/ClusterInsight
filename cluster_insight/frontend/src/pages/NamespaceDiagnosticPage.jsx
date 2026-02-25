@@ -59,12 +59,79 @@ function StatCard({ icon: Icon, label, value, subValue, color = 'blue' }) {
   )
 }
 
-function RemedyCard({ remedy, index }) {
+function RemedyCard({ remedy, index, clusterId, onRemediated }) {
   const [expanded, setExpanded] = useState(false)
+  const [actions, setActions] = useState(null)
+  const [loadingActions, setLoadingActions] = useState(false)
+  const [executing, setExecuting] = useState(null)
+  const [result, setResult] = useState(null)
+  const [confirmAction, setConfirmAction] = useState(null)
+
+  const RISK_COLORS = {
+    low: 'bg-emerald-600/80 hover:bg-emerald-500 border-emerald-500/30',
+    medium: 'bg-yellow-600/80 hover:bg-yellow-500 border-yellow-500/30',
+    high: 'bg-red-600/80 hover:bg-red-500 border-red-500/30',
+  }
+
+  const loadActions = async () => {
+    if (actions || !remedy.resource_kind || !remedy.resource_name) return
+    setLoadingActions(true)
+    try {
+      // Build a pseudo-incident to fetch actions
+      const res = await api.executeRemediation('suggest', {
+        resource_kind: remedy.resource_kind,
+        resource_name: remedy.resource_name,
+        namespace: remedy.namespace,
+        severity: remedy.severity,
+        title: remedy.title,
+      }, clusterId).catch(() => null)
+      // Fallback: build actions from remedy data
+      const builtActions = []
+      if (remedy.resource_kind === 'Pod') {
+        builtActions.push({ action: 'delete_pod', label: 'Restart Pod', risk: 'low', params: { name: remedy.resource_name, namespace: remedy.namespace } })
+      }
+      if (remedy.resource_kind === 'Deployment') {
+        builtActions.push({ action: 'restart_deployment', label: 'Rolling Restart', risk: 'medium', params: { name: remedy.resource_name, namespace: remedy.namespace } })
+        builtActions.push({ action: 'scale_deployment', label: 'Scale to 1', risk: 'medium', params: { name: remedy.resource_name, namespace: remedy.namespace, replicas: 1 } })
+      }
+      if (remedy.resource_kind === 'PersistentVolumeClaim') {
+        builtActions.push({ action: 'delete_pvc', label: 'Delete & Recreate PVC', risk: 'high', params: { name: remedy.resource_name, namespace: remedy.namespace } })
+      }
+      setActions(builtActions)
+    } catch (e) {
+      setActions([])
+    } finally {
+      setLoadingActions(false)
+    }
+  }
+
+  const handleExpand = () => {
+    const next = !expanded
+    setExpanded(next)
+    if (next) loadActions()
+  }
+
+  const executeAction = async (action) => {
+    setConfirmAction(null)
+    setExecuting(action.action)
+    setResult(null)
+    try {
+      const res = await api.executeRemediation(action.action, action.params, clusterId)
+      setResult(res.result)
+      if (res.result?.success && onRemediated) {
+        setTimeout(() => onRemediated(), 2000)
+      }
+    } catch (e) {
+      setResult({ success: false, error: e.message })
+    } finally {
+      setExecuting(null)
+    }
+  }
+
   return (
     <div className="bg-gray-800/50 border border-gray-700/50 rounded-lg overflow-hidden">
       <button
-        onClick={() => setExpanded(!expanded)}
+        onClick={handleExpand}
         className="w-full flex items-center justify-between px-4 py-3 hover:bg-gray-800/80 transition-colors"
       >
         <div className="flex items-center gap-3">
@@ -103,6 +170,55 @@ function RemedyCard({ remedy, index }) {
               <pre className="text-sm text-gray-300 whitespace-pre-wrap bg-emerald-500/5 border border-emerald-500/10 rounded p-3 font-mono text-xs">{remedy.recommended_fix}</pre>
             </div>
           )}
+          {/* Quick Actions */}
+          <div className="border-t border-gray-700/30 pt-3">
+            <h5 className="text-xs font-semibold text-gray-500 uppercase mb-2 flex items-center gap-1">
+              <Zap size={12} className="text-yellow-400" />
+              Quick Actions
+            </h5>
+            {loadingActions ? (
+              <div className="text-xs text-gray-500">Loading actions...</div>
+            ) : actions && actions.length > 0 ? (
+              <div className="space-y-2">
+                {actions.map((action, i) => (
+                  <div key={i} className="flex items-center gap-2">
+                    {confirmAction === i ? (
+                      <div className="flex items-center gap-2 bg-gray-900/60 border border-gray-700/50 rounded-lg px-3 py-2 flex-1">
+                        <span className="text-xs text-yellow-400 flex-1">Confirm: {action.label}?</span>
+                        <button onClick={() => executeAction(action)}
+                          className="px-2 py-1 bg-red-600 hover:bg-red-500 text-white text-xs rounded font-medium">
+                          Yes, Apply
+                        </button>
+                        <button onClick={() => setConfirmAction(null)}
+                          className="px-2 py-1 bg-gray-700 hover:bg-gray-600 text-gray-300 text-xs rounded">
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => setConfirmAction(i)}
+                        disabled={!!executing}
+                        className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs text-white font-medium border transition-colors disabled:opacity-50 ${RISK_COLORS[action.risk] || RISK_COLORS.medium}`}
+                      >
+                        <Zap size={12} />
+                        {executing === action.action ? 'Applying...' : action.label}
+                        <span className="text-[10px] opacity-70">({action.risk} risk)</span>
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : actions ? (
+              <div className="text-xs text-gray-500">No automated actions available.</div>
+            ) : null}
+
+            {result && (
+              <div className={`mt-2 text-xs px-3 py-2 rounded-lg border ${result.success ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400' : 'bg-red-500/10 border-red-500/30 text-red-400'}`}>
+                {result.success ? `\u2713 ${result.message}` : `\u2717 ${result.error}`}
+              </div>
+            )}
+          </div>
+
           <div className="flex items-center gap-4 text-xs text-gray-500">
             <span>Namespace: {remedy.namespace || 'N/A'}</span>
             <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-400 border border-blue-500/20">
@@ -115,7 +231,7 @@ function RemedyCard({ remedy, index }) {
   )
 }
 
-function DiagnosticReportPanel({ report }) {
+function DiagnosticReportPanel({ report, clusterId, onRemediated }) {
   if (!report) return null
   return (
     <div className="space-y-6">
@@ -170,7 +286,7 @@ function DiagnosticReportPanel({ report }) {
           </h3>
           <div className="space-y-2">
             {report.remedies.map((remedy, i) => (
-              <RemedyCard key={i} remedy={remedy} index={i} />
+              <RemedyCard key={i} remedy={remedy} index={i} clusterId={clusterId} onRemediated={onRemediated} />
             ))}
           </div>
         </div>
@@ -452,7 +568,7 @@ export default function NamespaceDiagnosticPage({ clusterId, clusterName, onBack
                 View Dashboard
               </button>
             </div>
-            <DiagnosticReportPanel report={diagnosticReport} />
+            <DiagnosticReportPanel report={diagnosticReport} clusterId={clusterId} onRemediated={handleRunDiagnostic} />
           </>
         )}
 

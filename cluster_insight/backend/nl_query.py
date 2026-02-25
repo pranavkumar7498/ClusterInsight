@@ -1,30 +1,135 @@
 """
 Natural Language Query Engine for ClusterInsight
 Parses user questions and returns relevant cluster data.
-Uses keyword matching by default, optional LLM for complex queries.
+Keyword matching for structured queries, LLM for conversational/complex questions.
 """
 
+import json
 import re
 import logging
 from typing import Optional
+from backend.config import settings
 from backend.models import ClusterSnapshot, StructuredContext, AIAnalysis
 
 logger = logging.getLogger("cluster_insight.nl_query")
+
+try:
+    from openai import OpenAI
+    _OPENAI_OK = True
+except ImportError:
+    _OPENAI_OK = False
+
+_CHAT_SYSTEM = """You are ClusterInsight AI, a Kubernetes cluster assistant.
+You answer questions about the cluster using the provided telemetry context.
+Rules:
+- Be concise — 2-4 sentences max unless the user asks for detail.
+- Reference actual resource names, namespaces, and counts from the data.
+- If the data shows an issue, explain the root cause briefly and suggest a fix.
+- If the cluster is healthy, say so confidently.
+- Use markdown bold for emphasis. Do not use code blocks unless showing a kubectl command.
+- Never make up data that isn't in the context."""
+
+
+def _build_compact_context(snapshot: ClusterSnapshot, context: StructuredContext, analysis: AIAnalysis) -> str:
+    """Build a compact text summary of cluster state for the LLM (token-efficient)."""
+    lines = [
+        f"Cluster health: {analysis.overall_health}",
+        f"Nodes: {context.healthy_nodes}/{context.total_nodes} healthy",
+        f"Pods: {context.running_pods}/{context.total_pods} running",
+    ]
+    if context.failing_pods:
+        names = [p['name'] + '(' + p.get('namespace','') + '): ' + p.get('status','?') for p in context.failing_pods[:8]]
+        lines.append(f"Failing pods: {', '.join(names)}")
+    if context.crashlooping_pods:
+        names = [p['name'] + '(' + p.get('namespace','') + ')' for p in context.crashlooping_pods[:5]]
+        lines.append(f"CrashLooping: {', '.join(names)}")
+    if context.oom_killed_pods:
+        names = [p['name'] + '(' + p.get('namespace','') + ')' for p in context.oom_killed_pods[:5]]
+        lines.append(f"OOMKilled: {', '.join(names)}")
+    if context.pending_pvcs:
+        names = [p['name'] + '(' + p.get('namespace','') + '): sc=' + p.get('storage_class','?') for p in context.pending_pvcs[:5]]
+        lines.append(f"Pending PVCs: {', '.join(names)}")
+    if context.degraded_deployments:
+        names = [d['name'] + '(' + d.get('namespace','') + '): ' + str(d.get('ready',0)) + '/' + str(d.get('replicas',0)) for d in context.degraded_deployments[:5]]
+        lines.append(f"Degraded deployments: {', '.join(names)}")
+    if context.unhealthy_nodes:
+        names = [n['name'] + ': ' + n.get('status','?') for n in context.unhealthy_nodes[:5]]
+        lines.append(f"Unhealthy nodes: {', '.join(names)}")
+    if analysis.incidents:
+        lines.append(f"Active incidents ({len(analysis.incidents)}):")
+        for inc in analysis.incidents[:6]:
+            sev = inc.severity.value if hasattr(inc.severity, 'value') else inc.severity
+            lines.append(f"  - [{sev}] {inc.title} ({inc.resource_kind}/{inc.resource_name} in {inc.namespace})")
+            if inc.ai_root_cause:
+                lines.append(f"    RCA: {inc.ai_root_cause[:150]}")
+    if context.warning_events:
+        lines.append(f"Warning events ({len(context.warning_events)}):")
+        for ev in context.warning_events[:8]:
+            lines.append(f"  - [{ev.get('reason','')}] {ev.get('kind','')}/{ev.get('name','')} in {ev.get('namespace','')}: {ev.get('message','')[:100]}")
+    if analysis.recommendations:
+        lines.append("Recommendations: " + "; ".join(analysis.recommendations[:4]))
+    return "\n".join(lines)
 
 
 class NLQueryEngine:
     """Process natural language queries against cluster state."""
 
-    def __init__(self, llm_engine=None):
-        self._llm = llm_engine
+    def __init__(self):
+        self._client = None
+        self._llm_available = False
+        self._init_llm()
+
+    def _init_llm(self):
+        if not _OPENAI_OK or not settings.OPENAI_API_KEY:
+            return
+        try:
+            kwargs = {"api_key": settings.OPENAI_API_KEY}
+            if settings.OPENAI_BASE_URL:
+                kwargs["base_url"] = settings.OPENAI_BASE_URL
+            self._client = OpenAI(**kwargs)
+            self._llm_available = True
+        except Exception as e:
+            logger.warning(f"NL Query LLM init failed: {e}")
 
     def query(self, question: str, snapshot: ClusterSnapshot,
               context: StructuredContext, analysis: AIAnalysis) -> dict:
         q = question.lower().strip()
+        # Fast path: keyword matching for structured data queries
         result = self._keyword_query(q, snapshot, context, analysis)
         if result.get("results") or result.get("answer"):
             return result
+        # LLM path: send question + compact context to get a real AI answer
+        if self._llm_available:
+            return self._llm_answer(question, snapshot, context, analysis)
+        # Fallback: static summary
         return self._general_answer(q, snapshot, context, analysis)
+
+    def _llm_answer(self, question, snapshot, context, analysis):
+        """Send the question + compact cluster context to the LLM."""
+        compact = _build_compact_context(snapshot, context, analysis)
+        user_msg = f"Cluster telemetry:\n{compact}\n\nUser question: {question}"
+        try:
+            resp = self._client.chat.completions.create(
+                model=settings.LLM_MODEL,
+                temperature=0.3,
+                messages=[
+                    {"role": "system", "content": _CHAT_SYSTEM},
+                    {"role": "user", "content": user_msg},
+                ],
+                max_tokens=400,
+            )
+            answer = resp.choices[0].message.content.strip()
+            return {
+                "query": question,
+                "title": "AI Answer",
+                "answer": answer,
+                "results": [],
+                "result_type": "ai",
+                "count": 0,
+            }
+        except Exception as e:
+            logger.warning(f"NL Query LLM call failed: {e}")
+            return self._general_answer(question.lower(), snapshot, context, analysis)
 
     def _keyword_query(self, q, snapshot, context, analysis):
         if re.search(r'crash\s*loop|crashloop|crashing', q):
